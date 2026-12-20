@@ -1,0 +1,68 @@
+cmake_minimum_required(VERSION 3.20)
+project(afr_hook_bridge LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+option(AFR_WITH_LLAMA "Link against libllama and libggml C ABI" OFF)
+option(AFR_USE_FAST_LINKER "Use lld or mold linker when available" ON)
+
+if(AFR_USE_FAST_LINKER)
+  if(UNIX AND NOT APPLE)
+    find_program(MOLD_LINKER mold)
+    find_program(LLD_LINKER ld.lld)
+    if(MOLD_LINKER)
+      add_link_options(-fuse-ld=mold)
+      message(STATUS "AFR: using mold linker (${MOLD_LINKER})")
+    elseif(LLD_LINKER)
+      add_link_options(-fuse-ld=lld)
+      message(STATUS "AFR: using lld linker (${LLD_LINKER})")
+    endif()
+  elseif(WIN32)
+    find_program(LLD_LINK_LINKER lld-link)
+    if(LLD_LINK_LINKER AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      add_link_options(-fuse-ld=lld)
+      message(STATUS "AFR: using lld-link linker (${LLD_LINK_LINKER})")
+    endif()
+  endif()
+endif()
+
+add_library(afr_hook_bridge SHARED
+  src/afr_metrics.cpp
+  src/afr_cb_eval.cpp
+  src/afr_bridge_c_api.cpp
+)
+
+target_include_directories(afr_hook_bridge
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(afr_hook_bridge PRIVATE -O3 -Wall -Wextra -Wpedantic)
+elseif(MSVC)
+  target_compile_options(afr_hook_bridge PRIVATE /O2 /W4)
+endif()
+
+if(AFR_WITH_LLAMA)
+  # Locate llama.cpp / ggml v1.0+ installation via CMAKE_PREFIX_PATH or LLAMA_DIR
+  find_path(LLAMA_INCLUDE_DIR llama.h HINTS $ENV{LLAMA_DIR}/include)
+  find_path(GGML_INCLUDE_DIR ggml.h HINTS $ENV{LLAMA_DIR}/include $ENV{LLAMA_DIR}/ggml/include)
+  find_library(LLAMA_LIBRARY llama HINTS $ENV{LLAMA_DIR}/build/src $ENV{LLAMA_DIR}/build/bin $ENV{LLAMA_DIR}/lib)
+  find_library(GGML_LIBRARY ggml HINTS $ENV{LLAMA_DIR}/build/ggml/src $ENV{LLAMA_DIR}/build/bin $ENV{LLAMA_DIR}/lib)
+
+  if(LLAMA_INCLUDE_DIR AND GGML_INCLUDE_DIR AND LLAMA_LIBRARY AND GGML_LIBRARY)
+    target_compile_definitions(afr_hook_bridge PUBLIC AFR_HAS_LLAMA=1)
+    target_include_directories(afr_hook_bridge PRIVATE ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR})
+    target_link_libraries(afr_hook_bridge PRIVATE ${LLAMA_LIBRARY} ${GGML_LIBRARY})
+
+    add_executable(afr_llama_smoke src/afr_llama_smoke.cpp)
+    target_include_directories(afr_llama_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR})
+    target_link_libraries(afr_llama_smoke PRIVATE afr_hook_bridge ${LLAMA_LIBRARY} ${GGML_LIBRARY})
+    message(STATUS "AFR: linked libllama (${LLAMA_LIBRARY}) and libggml (${GGML_LIBRARY}) + afr_llama_smoke")
+  else()
+    message(FATAL_ERROR "AFR_WITH_LLAMA=ON but libllama/libggml headers or libraries were not found.")
+  endif()
+endif()

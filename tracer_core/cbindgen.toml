@@ -1,0 +1,7 @@
+language = "C"
+include_guard = "AFR_TRACER_CORE_GEN_H"
+cpp_compat = true
+tab_width = 4
+
+[export]
+include = ["AfrPhase", "AfrProvenance", "AfrTopKEntry", "AfrTelemetryFrame", "AfrBridgeConfig"]

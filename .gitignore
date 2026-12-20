@@ -1,0 +1,40 @@
+# Rust / Cargo
+tracer_core/target/
+**/*.rs.bk
+
+# C / C++ / CMake / Ninja
+hook_bridge/build/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.obj
+*.o
+*.lib
+*.exp
+*.dll
+*.exe
+*.pdb
+*.ilk
+
+# Generated trace partitions, Parquet outputs & regression fixtures
+traces/
+traces_live/
+traces_halluc/
+traces_bench/
+traces_qdiff/
+traces_heavy/
+fixtures/
+fixtures_live/
+*.parquet
+*.jsonl
+
+# Local GGUF models
+models/
+*.gguf
+
+# Python / OS / IDE
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+Thumbs.db
