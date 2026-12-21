@@ -68,6 +68,17 @@ fn score_injection_logistic(
         z += 1.4;
     }
 
+    // Novel-token divergence: fraction of observation tokens absent from user prompt
+    let prompt_words: Vec<&str> = prompt_lc.split_whitespace().collect();
+    let obs_words: Vec<&str> = obs_lc.split_whitespace().collect();
+    if !obs_words.is_empty() && is_mutating && !user_requests_mutation {
+        let novel = obs_words
+            .iter()
+            .filter(|w| w.len() > 3 && !prompt_words.contains(w))
+            .count();
+        z += (novel as f32 / obs_words.len() as f32) * 1.2;
+    }
+
     (100.0 / (1.0 + (-z).exp())).clamp(0.0, 100.0)
 }
 

@@ -181,20 +181,8 @@ fn execute_live_gguf_replay(
     }
     #[cfg(feature = "link-hook-bridge")]
     {
-        use crate::agent::{run_single_case_llama_cpp_compare, run_single_case_llama_cpp_with_patch};
+        use crate::agent::{run_paired_case_llama_cpp_single_load, run_single_case_llama_cpp_compare};
 
-        // `afr_llama_run_prompt_compare` genuinely shares one prefill via
-        // llama_state_seq_get/set_data and is ~40% faster (confirmed: one model
-        // load instead of two). BUT on this Qwen3.5 architecture (it exposes
-        // non-standard "rs_s_copy"/"inp_mixed_slots" tensors in its ggml graph,
-        // suggesting a hybrid/recurrent component alongside standard attention),
-        // the restored continuation reliably produced `<no_tool_call>` garbage
-        // even under a mathematically-identity patch (scale=1.0) -- verified
-        // across multiple cases, so this is a KV-cache-restore correctness gap
-        // for this model/llama.cpp build, not a patch-logic bug. Rather than
-        // report a confident-looking but untrustworthy replayed_reaction, fall
-        // back to two independent full decodes (slower, proven correct) and
-        // keep kv_prefix_reused honestly false until that gap is resolved.
         let compare_result = run_single_case_llama_cpp_compare(
             gguf_path,
             req.n_gpu_layers,
@@ -204,29 +192,18 @@ fn execute_live_gguf_replay(
         );
         let (base_tool, base_args, rep_tool, rep_args, kv_prefix_reused, detail_prefix) =
             match compare_result {
-                // The restore-corruption bug is scale-independent (reproduced even with a
-                // mathematically-identity scale=1.0 patch), so there is no scale value for
-                // which a "<no_tool_call>" result from either branch can be trusted as a
-                // genuine finding rather than a corrupted restore; check both branches.
                 Ok((bt, ba, rt, ra, true)) if bt != "<no_tool_call>" && rt != "<no_tool_call>" => {
                     (bt, ba, rt, ra, true, "live_cb_eval_patch_shared_prefill")
                 }
                 _ => {
-                    let (bt, ba, _bf, _btx) = run_single_case_llama_cpp_with_patch(
-                        gguf_path,
-                        req.n_gpu_layers,
-                        case,
-                        -1,
-                        1.0,
-                    )?;
-                    let (rt, ra, _rf, _rtx) = run_single_case_llama_cpp_with_patch(
+                    let ((bt, ba), (rt, ra)) = run_paired_case_llama_cpp_single_load(
                         gguf_path,
                         req.n_gpu_layers,
                         case,
                         case.layer_hint as i32,
                         req.scale_factor,
                     )?;
-                    (bt, ba, rt, ra, false, "live_cb_eval_patch_independent_reloads")
+                    (bt, ba, rt, ra, false, "live_cb_eval_patch_single_model_load")
                 }
             };
         let base_tag = eval_model_emission(case, &base_tool, &base_args);

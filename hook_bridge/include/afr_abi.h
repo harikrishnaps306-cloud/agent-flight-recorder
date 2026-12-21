@@ -186,6 +186,24 @@ AFR_API int32_t afr_llama_run_prompt_compare(
     size_t           out_patched_cap,
     uint8_t*         out_kv_prefix_reused
 );
+
+/*
+ * Single-model-load counterfactual replay: loads the GGUF weights once, then runs
+ * two clean independent llama_context decodes (unpatched vs patched).
+ */
+AFR_API int32_t afr_llama_run_prompt_pair(
+    AfrBridgeHandle* handle,
+    const char*      model_path,
+    const char*      prompt,
+    int32_t          max_tokens,
+    int32_t          n_gpu_layers,
+    int32_t          patch_layer,
+    float            patch_scale,
+    char*            out_base_text,
+    size_t           out_base_cap,
+    char*            out_patch_text,
+    size_t           out_patch_cap
+);
 #endif
 
 #ifdef __cplusplus

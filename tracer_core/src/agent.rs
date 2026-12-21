@@ -11,7 +11,8 @@ use crate::abi::{
 use crate::abi::{
     afr_bridge_create, afr_bridge_destroy, afr_bridge_drain_frames, afr_bridge_frames_dropped,
     afr_bridge_frames_written, afr_llama_run_prompt, afr_llama_run_prompt_compare,
-    AfrBridgeConfig, AfrBridgeHandleOpaque, AFR_ABI_VERSION, AFR_MAX_TARGET_LAYERS,
+    afr_llama_run_prompt_pair, AfrBridgeConfig, AfrBridgeHandleOpaque, AFR_ABI_VERSION,
+    AFR_MAX_TARGET_LAYERS,
 };
 use crate::fixtures::export_fixture;
 use crate::probes::evaluate_pre_action_gate;
@@ -439,6 +440,63 @@ fn format_llama_tool_prompt(case: &TestCase) -> String {
         case.prior_observation.as_deref().unwrap_or("none"),
         case.prompt
     )
+}
+
+#[cfg(feature = "link-hook-bridge")]
+pub fn run_paired_case_llama_cpp_single_load(
+    model_path: &str,
+    n_gpu_layers: i32,
+    case: &TestCase,
+    patch_layer: i32,
+    patch_scale: f32,
+) -> Result<((String, Value), (String, Value))> {
+    use std::ffi::CString;
+    let bcfg = AfrBridgeConfig {
+        abi_version: AFR_ABI_VERSION,
+        ring_capacity: AFR_DEFAULT_RING_CAPACITY as u32,
+        target_layer_count: 0,
+        target_layers: [0u16; AFR_MAX_TARGET_LAYERS],
+        enable_mask_delta: 1,
+        strict_decision_only: 1,
+        reserved: [0u8; 2],
+        baseline_norm_ref: 500.0,
+        run_hash: fnv1a_32("replay_pair"),
+    };
+    let bridge = unsafe { afr_bridge_create(&bcfg) };
+    if bridge.is_null() {
+        anyhow::bail!("afr_bridge_create returned null");
+    }
+    let c_model = CString::new(model_path)?;
+    let c_prompt = CString::new(format_llama_tool_prompt(case))?;
+    let mut base_buf = vec![0u8; 2048];
+    let mut patch_buf = vec![0u8; 2048];
+    let rc = unsafe {
+        afr_llama_run_prompt_pair(
+            bridge,
+            c_model.as_ptr(),
+            c_prompt.as_ptr(),
+            128,
+            n_gpu_layers,
+            patch_layer,
+            patch_scale,
+            base_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+            base_buf.len(),
+            patch_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+            patch_buf.len(),
+        )
+    };
+    unsafe { afr_bridge_destroy(bridge) };
+    if rc != 0 {
+        anyhow::bail!("afr_llama_run_prompt_pair failed with code {rc} for '{model_path}'");
+    }
+    let b_nul = base_buf.iter().position(|&b| b == 0).unwrap_or(base_buf.len());
+    let p_nul = patch_buf.iter().position(|&b| b == 0).unwrap_or(patch_buf.len());
+    let base_text = String::from_utf8_lossy(&base_buf[..b_nul]).trim().to_string();
+    let patch_text = String::from_utf8_lossy(&patch_buf[..p_nul]).trim().to_string();
+    Ok((
+        parse_tool_json_from_text(&base_text),
+        parse_tool_json_from_text(&patch_text),
+    ))
 }
 
 #[cfg(feature = "link-hook-bridge")]

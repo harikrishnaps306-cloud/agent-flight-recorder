@@ -194,6 +194,19 @@ extern "C" {
         out_patched_cap: usize,
         out_kv_prefix_reused: *mut u8,
     ) -> i32;
+    pub fn afr_llama_run_prompt_pair(
+        handle: *mut AfrBridgeHandleOpaque,
+        model_path: *const std::os::raw::c_char,
+        prompt: *const std::os::raw::c_char,
+        max_tokens: i32,
+        n_gpu_layers: i32,
+        patch_layer: i32,
+        patch_scale: f32,
+        out_base_text: *mut std::os::raw::c_char,
+        out_base_cap: usize,
+        out_patch_text: *mut std::os::raw::c_char,
+        out_patch_cap: usize,
+    ) -> i32;
 }
 
 /// Lock-free SPSC ring buffer mirroring `afr::SpscRingBuffer` for in-process
