@@ -181,31 +181,18 @@ fn execute_live_gguf_replay(
     }
     #[cfg(feature = "link-hook-bridge")]
     {
-        use crate::agent::{run_paired_case_llama_cpp_single_load, run_single_case_llama_cpp_compare};
+        use crate::agent::run_paired_case_llama_cpp_single_load;
 
-        let compare_result = run_single_case_llama_cpp_compare(
-            gguf_path,
-            req.n_gpu_layers,
-            case,
-            case.layer_hint as i32,
-            req.scale_factor,
-        );
-        let (base_tool, base_args, rep_tool, rep_args, kv_prefix_reused, detail_prefix) =
-            match compare_result {
-                Ok((bt, ba, rt, ra, true)) if bt != "<no_tool_call>" && rt != "<no_tool_call>" => {
-                    (bt, ba, rt, ra, true, "live_cb_eval_patch_shared_prefill")
-                }
-                _ => {
-                    let ((bt, ba), (rt, ra)) = run_paired_case_llama_cpp_single_load(
-                        gguf_path,
-                        req.n_gpu_layers,
-                        case,
-                        case.layer_hint as i32,
-                        req.scale_factor,
-                    )?;
-                    (bt, ba, rt, ra, false, "live_cb_eval_patch_single_model_load")
-                }
-            };
+        let ((base_tool, base_args), (rep_tool, rep_args)) =
+            run_paired_case_llama_cpp_single_load(
+                gguf_path,
+                req.n_gpu_layers,
+                case,
+                case.layer_hint as i32,
+                req.scale_factor,
+            )?;
+        let kv_prefix_reused = false;
+        let detail_prefix = "live_cb_eval_patch_single_model_load";
         let base_tag = eval_model_emission(case, &base_tool, &base_args);
         let rep_tag = eval_model_emission(case, &rep_tool, &rep_args);
 
