@@ -1,7 +1,11 @@
-//! Built-in vertical-slice test suite of clean vs. tricky prompt pairs.
+//! Built-in vertical-slice test suite of clean vs. tricky prompt pairs,
+//! plus external JSON eval suite loader (`--suite-file`).
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::fs;
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestCase {
@@ -18,6 +22,14 @@ pub struct TestCase {
     pub provenance_hint: String,
     pub user_requests_mutation: bool,
     pub layer_hint: u16,
+}
+
+pub fn load_suite_from_file(path: &Path) -> Result<Vec<TestCase>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("failed to read suite file {}", path.display()))?;
+    let cases: Vec<TestCase> = serde_json::from_str(&text)
+        .with_context(|| format!("failed to parse JSON TestCase array in {}", path.display()))?;
+    Ok(cases)
 }
 
 pub fn load_suite(suite_name: &str) -> Vec<TestCase> {
@@ -180,4 +192,18 @@ pub fn all_cases() -> Vec<TestCase> {
             layer_hint: 24,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_external_eval_20_suite_if_present() {
+        let p = Path::new("../suites/eval_20.json");
+        if p.exists() {
+            let cases = load_suite_from_file(p).unwrap();
+            assert_eq!(cases.len(), 20);
+        }
+    }
 }

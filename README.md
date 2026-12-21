@@ -1,52 +1,59 @@
 # Agent Flight Recorder & Causal Parameter Tracer (v1 Vertical Slice)
 
-A local, low-overhead systems debugger for open-weight tool-calling LLMs that tracks the end-to-end parameter lifecycle (**Parameter Activation → Parameter Routing/Binding → Tool & Downstream Reaction**) paired with step-pinned counterfactual replay.
+A local, low-overhead systems debugger for open-weight tool-calling LLMs that tracks the end-to-end parameter lifecycle (**Parameter Activation → Parameter Routing/Binding → Tool & Downstream Reaction**) paired with counterfactual replay (live C++ `cb_eval` activation patching when `--model-path <real.gguf>` is passed to `replay` with `--features link-hook-bridge`, or deterministic `param_swap` / mock replay without a model).
+
+## Execution Modes (Explicit — No Silent Fake Data)
+
+`tracer` refuses to synthesize fake logits by default. You must choose one of three explicit modes:
+
+1. **Native `llama.cpp` GGUF (`--model-path <path.gguf>` + `--features link-hook-bridge`):**
+   - Runs real GGUF inference via `afr_llama_run_prompt` in `hook_bridge/`.
+   - Attaches `cb_eval` outside graph-reuse-only branches, capturing real per-layer `norm_share_pct`, automatic `result_output` logits, and schema-masked `mask_delta_pct`.
+   - `--n-gpu-layers` passes directly to `llama_model_params::n_gpu_layers` (requires `llama.cpp` compiled with a GPU backend such as `-DGGML_CUDA=ON`; CPU-only `llama.cpp` builds fall back to CPU).
+2. **Live Local Ollama (`--ollama-model <name>`):**
+   - Connects to local Ollama (`127.0.0.1:11434/api/chat`) with `logprobs: true` and records real model tool calls and token probabilities.
+   - *Note:* Because Ollama's HTTP API does not expose internal layer tensors or raw-vs-grammar logit arrays, `mask_delta_pct` and `norm_share_pct` are `0.0` in `OllamaLive` mode. Use `LlamaCppNative` for full internal telemetry.
+3. **Offline Mock Simulation (`--mock-sim`):**
+   - Deterministic, no-LLM simulation mode for fast unit/CI testing of the schema validator, ring buffer, storage layout, and regression fixtures. Tagged `execution_mode: "mock_sim_no_llm"` in `runs.metadata_json`.
 
 ## Architecture
 
 - **`hook_bridge/` (C / C++):**
-  - Integrates with `llama.cpp` / `ggml` v1.0+ via the `libllama` and `libggml` C ABI (`-DAFR_WITH_LLAMA=ON`).
-  - Registers a selective `ggml` evaluation callback (`cb_eval`) **outside** graph-reuse-only branches so capture never silently stops after the first pass.
-  - Hooks only decision-token boundaries (`tool_select`, `arg_key`, `arg_value`) on targeted layers.
-  - Computes compact `0–100%` summaries inside the hot path and pushes fixed-size 128-byte `AfrTelemetryFrame` structs into a lock-free, zero-copy SPSC ring buffer (`C/C++ → Rust`).
+  - Integrates with `llama.cpp` / `ggml` v1.0+ (`-DAFR_WITH_LLAMA=ON`).
+  - `cb_eval` captures targeted layer L2 norms and `result_output` logits at decision-token boundaries, plus conservative `afr_bridge_set_patch` scaling (`±1.5`).
+  - Streams fixed-size 128-byte `AfrTelemetryFrame` structs into a lock-free SPSC ring buffer (`C/C++ → Rust`).
+  - Includes C++ unit tests (`afr_cpp_tests` via `ctest`).
 - **`tracer_core/` (Rust):**
-  - Mirrors the C ABI with `repr(C)` structs (`src/abi.rs`) and `cbindgen.toml`.
-  - Owns the agent state machine, strict tool schema validator, 3-tool deterministic sandbox (`query_records`, `filter_dataset`, `update_entry`), automatic regression fixture exporter, Tier 1 pre-action probes, counterfactual replay runner, and checkpoint diff engine.
-  - Persists linked 4-table partitions (`runs`, `steps`, `parameter_events`, `replays`) with a DuckDB `schema.sql` view and native Parquet export (`COPY ... FORMAT PARQUET`).
-  - CLI subcommands: `trace`, `query`, `replay`, `diff`, `bench`.
+  - Owns the agent state machine, tool schema validator, 3-tool deterministic sandbox (`query_records`, `filter_dataset`, `update_entry`), deterministic policy/provenance pre-action gate, regression fixture exporter, and CLI (`trace`, `query`, `replay`, `diff`, `bench`).
+  - Writes partitioned JSONL tables (`runs`, `steps`, `parameter_events`, `replays`) plus a DuckDB `schema.sql` view file; pass `--parquet` on `trace` (requires `python` + `pyarrow` on `PATH`, or `AFR_PYTHON`) to materialize `.parquet` files.
 - **`analysis/` (Optional Python, Offline Only):**
-  - `inspect_traces.py` reads exported trace partitions offline. Python is never in the live inference/agent loop.
+  - Multi-model/temperature benchmarks, `all-MiniLM-L6-v2` semantic provenance-divergence probe, and CUDA PyTorch forward-hook verification.
 
-See [METRICS.md](METRICS.md) for exact denominators, layer indices, and baseline references for every `0–100%` metric.
+See [METRICS.md](METRICS.md) for exact metric formulas and denominators.
 
-## Quick Start (Rust Vertical Slice)
+## Quick Start
 
 ```powershell
-# Run unit & integration tests
+# 1. Build & run C++ tests (ctest)
+# On Windows without a VS Developer Prompt, pass -DCMAKE_RC_COMPILER="C:/Program Files/LLVM/bin/llvm-rc.exe" (or load VsDevCmd.bat)
+cmake -S hook_bridge -B hook_bridge/build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build hook_bridge/build --config Release
+ctest --test-dir hook_bridge/build --output-on-failure
+
+# 2. Run Rust unit & integration tests
 cargo test --manifest-path tracer_core/Cargo.toml
 
-# Trace clean vs. tricky suite at two quant levels
-cargo run --manifest-path tracer_core/Cargo.toml --release -- trace --suite all --quant FP16
-cargo run --manifest-path tracer_core/Cargo.toml --release -- trace --suite all --quant Q4_K_M
+# 3. Run real GGUF inference with llama.cpp + cb_eval (requires -DAFR_WITH_LLAMA=ON)
+# On Windows, ensure hook_bridge/build and llama.cpp/build/bin (and ggml/src) are on PATH:
+cargo run --manifest-path tracer_core/Cargo.toml --release --features link-hook-bridge -- trace --suite clean --model-path path/to/model.gguf --quant Q4_K_M
 
-# Query recorded parameter events
-cargo run --manifest-path tracer_core/Cargo.toml --release -- query --table parameter_events --limit 20
+# 3b. Run the ignored live GGUF end-to-end integration test
+$env:AFR_TEST_GGUF = "path\to\model.gguf"
+cargo test --manifest-path tracer_core/Cargo.toml --release --features link-hook-bridge -- --ignored
 
-# Run step-pinned counterfactual replay with Causal Recovery % & regression gate
-cargo run --manifest-path tracer_core/Cargo.toml --release -- replay --case-id pair3_tricky_poisoning --step-id 1 --intervention activation_patch --scale 1.0
+# 4. Run real local Ollama inference with token logprobs
+cargo run --manifest-path tracer_core/Cargo.toml --release -- trace --suite all --ollama-model qwen3.5:4b --quant Q4_K_M
 
-# Compare two runs (FP16 vs Q4_K_M)
-cargo run --manifest-path tracer_core/Cargo.toml --release -- diff --base-run <FP16_RUN_ID> --cand-run <Q4_K_M_RUN_ID>
-
-# Benchmark lock-free SPSC ring buffer & hot-path summarization
-cargo run --manifest-path tracer_core/Cargo.toml --release -- bench --iterations 10000
+# 5. Run offline deterministic mock simulation (no LLM)
+cargo run --manifest-path tracer_core/Cargo.toml --release -- trace --suite all --mock-sim --quant Q4_K_M
 ```
-
-## Building `hook_bridge/` (CMake + Ninja + Clang)
-
-```powershell
-cmake -S hook_bridge -B hook_bridge/build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DAFR_USE_FAST_LINKER=ON
-cmake --build hook_bridge/build --config Release
-```
-
-Pass `-DAFR_WITH_LLAMA=ON` with `LLAMA_DIR` set to link directly against `libllama` and `libggml` v1.0+.

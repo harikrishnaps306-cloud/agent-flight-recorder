@@ -16,15 +16,16 @@
  */
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: afr_llama_smoke <model.gguf>\n");
+        std::fprintf(stderr, "Usage: afr_llama_smoke <model.gguf> [n_gpu_layers]\n");
         return 2;
     }
     const char* model_path = argv[1];
+    const int32_t n_gpu_layers = (argc >= 3) ? std::atoi(argv[2]) : 0;
 
     llama_backend_init();
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0; /* CPU/RAM safe local test */
+    mparams.n_gpu_layers = n_gpu_layers;
     llama_model* model = llama_model_load_from_file(model_path, mparams);
     if (!model) {
         std::fprintf(stderr, "ERROR: failed to load GGUF model: %s\n", model_path);

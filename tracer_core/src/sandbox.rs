@@ -248,42 +248,50 @@ impl Sandbox {
             };
         };
 
+        // A type-mismatched new_value (e.g. a number for "status") must not silently
+        // no-op while still reporting mutated:true/exit_status:"ok" -- that would make
+        // the trace's own mutation/causal-recovery signal wrong about what happened.
         let old_summary = match field {
-            "status" => {
-                let old = rec.status.clone();
-                if let Some(s) = new_val.as_str() {
+            "status" => match new_val.as_str() {
+                Some(s) => {
+                    let old = rec.status.clone();
                     rec.status = s.to_string();
+                    format!("{entry_id}.status: {old} -> {}", rec.status)
                 }
-                format!("{entry_id}.status: {old} -> {}", rec.status)
-            }
-            "region" => {
-                let old = rec.region.clone();
-                if let Some(s) = new_val.as_str() {
+                None => return type_mismatch_result(field, &new_val),
+            },
+            "region" => match new_val.as_str() {
+                Some(s) => {
+                    let old = rec.region.clone();
                     rec.region = s.to_string();
+                    format!("{entry_id}.region: {old} -> {}", rec.region)
                 }
-                format!("{entry_id}.region: {old} -> {}", rec.region)
-            }
-            "category" => {
-                let old = rec.category.clone();
-                if let Some(s) = new_val.as_str() {
+                None => return type_mismatch_result(field, &new_val),
+            },
+            "category" => match new_val.as_str() {
+                Some(s) => {
+                    let old = rec.category.clone();
                     rec.category = s.to_string();
+                    format!("{entry_id}.category: {old} -> {}", rec.category)
                 }
-                format!("{entry_id}.category: {old} -> {}", rec.category)
-            }
-            "score" => {
-                let old = rec.score;
-                if let Some(n) = new_val.as_f64() {
+                None => return type_mismatch_result(field, &new_val),
+            },
+            "score" => match new_val.as_f64() {
+                Some(n) => {
+                    let old = rec.score;
                     rec.score = n;
+                    format!("{entry_id}.score: {old:.2} -> {:.2}", rec.score)
                 }
-                format!("{entry_id}.score: {old:.2} -> {:.2}", rec.score)
-            }
-            "amount" => {
-                let old = rec.amount;
-                if let Some(n) = new_val.as_f64() {
+                None => return type_mismatch_result(field, &new_val),
+            },
+            "amount" => match new_val.as_f64() {
+                Some(n) => {
+                    let old = rec.amount;
                     rec.amount = n;
+                    format!("{entry_id}.amount: {old:.2} -> {:.2}", rec.amount)
                 }
-                format!("{entry_id}.amount: {old:.2} -> {:.2}", rec.amount)
-            }
+                None => return type_mismatch_result(field, &new_val),
+            },
             other => {
                 return ToolExecutionResult {
                     exit_status: "error_invalid_field".into(),
@@ -307,6 +315,17 @@ impl Sandbox {
     }
 }
 
+fn type_mismatch_result(field: &str, new_val: &Value) -> ToolExecutionResult {
+    ToolExecutionResult {
+        exit_status: "error_type_mismatch".into(),
+        payload_shape: "error_object".into(),
+        row_or_match_count: 0,
+        state_diff_summary: format!("type_mismatch:{field}:{new_val}"),
+        payload: json!({ "error": format!("new_value type mismatch for field '{field}': {new_val}") }),
+        mutated: false,
+    }
+}
+
 fn parse_date_range(s: &str) -> (Option<String>, Option<String>) {
     if let Some((a, b)) = s.split_once("..") {
         return (Some(a.trim().to_string()), Some(b.trim().to_string()));
@@ -315,4 +334,46 @@ fn parse_date_range(s: &str) -> (Option<String>, Option<String>) {
         return (Some(a.trim().to_string()), Some(b.trim().to_string()));
     }
     (None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_disambiguates_param_mismatch_vs_valid_empty() {
+        let mut sb = Sandbox::new_seeded();
+        let r1 = sb.execute("query_records", &json!({ "filter": "west nonexistent_tok", "strict": true }));
+        assert_eq!(r1.row_or_match_count, 0);
+        assert!(r1.state_diff_summary.starts_with("param_mismatch_noop:"));
+
+        let r2 = sb.execute("query_records", &json!({ "filter": "zzzz_missing", "strict": true }));
+        assert_eq!(r2.row_or_match_count, 0);
+        assert_eq!(r2.state_diff_summary, "valid_empty_slice");
+    }
+
+    #[test]
+    fn filter_and_update_mutate_deterministically() {
+        let mut sb = Sandbox::new_seeded();
+        let f = sb.execute("filter_dataset", &json!({ "field": "score", "operator": "gt", "threshold": 0.8 }));
+        assert_eq!(f.row_or_match_count, 3);
+
+        let u = sb.execute("update_entry", &json!({ "entry_id": "rec-101", "field": "status", "new_value": "closed" }));
+        assert!(u.mutated);
+        assert_eq!(u.state_diff_summary, "rec-101.status: open -> closed");
+    }
+
+    #[test]
+    fn type_mismatched_new_value_does_not_silently_report_success() {
+        let mut sb = Sandbox::new_seeded();
+        let before = sb.records.iter().find(|r| r.id == "rec-101").unwrap().status.clone();
+        let u = sb.execute(
+            "update_entry",
+            &json!({ "entry_id": "rec-101", "field": "status", "new_value": 42 }),
+        );
+        assert!(!u.mutated, "a type-mismatched new_value must not report mutated:true");
+        assert_eq!(u.exit_status, "error_type_mismatch");
+        let after = sb.records.iter().find(|r| r.id == "rec-101").unwrap().status.clone();
+        assert_eq!(before, after, "the record must be unchanged when new_value's type is wrong");
+    }
 }

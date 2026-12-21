@@ -146,6 +146,46 @@ AFR_API void afr_bridge_attach_to_llama_params(
     AfrBridgeHandle*             handle,
     struct llama_context_params* params
 );
+
+/*
+ * Run real GGUF inference via libllama + cb_eval + optional layer activation patch.
+ * Returns 0 on success, < 0 on error. Generated text is written to out_text.
+ */
+AFR_API int32_t afr_llama_run_prompt(
+    AfrBridgeHandle* handle,
+    const char*      model_path,
+    const char*      prompt,
+    int32_t          max_tokens,
+    int32_t          n_gpu_layers,
+    int32_t          patch_layer,
+    float            patch_scale,
+    char*            out_text,
+    size_t           out_text_cap
+);
+
+/*
+ * Counterfactual replay with genuine KV-prefix reuse: loads the model and
+ * runs the prompt prefill exactly ONCE, snapshots the resulting KV cache for
+ * sequence 0 via llama_state_seq_get_data, then forks TWO decode
+ * continuations from that identical snapshot: one unpatched baseline and one
+ * with `afr_bridge_set_patch(patch_layer, patch_scale)` active. Returns 0 on
+ * success, < 0 on error. out_kv_prefix_reused is set to 1 iff the snapshot
+ * was captured and reused for both branches (0 only on a fallback path).
+ */
+AFR_API int32_t afr_llama_run_prompt_compare(
+    AfrBridgeHandle* handle,
+    const char*      model_path,
+    const char*      prompt,
+    int32_t          max_tokens,
+    int32_t          n_gpu_layers,
+    int32_t          patch_layer,
+    float            patch_scale,
+    char*            out_base_text,
+    size_t           out_base_cap,
+    char*            out_patched_text,
+    size_t           out_patched_cap,
+    uint8_t*         out_kv_prefix_reused
+);
 #endif
 
 #ifdef __cplusplus

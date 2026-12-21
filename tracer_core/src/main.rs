@@ -4,12 +4,12 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Instant;
 use tracer_core::abi::{compute_logit_metrics, AfrTelemetryFrame, SpscRingBuffer};
-use tracer_core::agent::{run_suite, AgentConfig};
+use tracer_core::agent::{run_suite, AgentConfig, ExecutionMode};
 use tracer_core::diff::diff_runs;
 use tracer_core::replay::{execute_replay, ReplayRequest};
 use tracer_core::schema::InterventionType;
 use tracer_core::store::TraceStore;
-use tracer_core::suite::load_suite;
+use tracer_core::suite::{load_suite, load_suite_from_file};
 
 #[derive(Parser)]
 #[command(
@@ -33,15 +33,30 @@ enum Commands {
         /// Prompt suite: all | clean | tricky
         #[arg(long, default_value = "all")]
         suite: String,
-        #[arg(long, default_value = "models/qwen3-4b-q4_k_m.gguf")]
+        /// Optional external JSON eval suite file (overrides --suite)
+        #[arg(long)]
+        suite_file: Option<PathBuf>,
+        /// Path to local GGUF model (used with --features link-hook-bridge)
+        #[arg(long, default_value = "")]
         model_path: String,
+        /// Local Ollama model name for live inference (e.g. qwen3.5:4b)
+        #[arg(long)]
+        ollama_model: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:11434")]
+        ollama_addr: String,
+        /// Explicit offline mock simulation (no real LLM inference)
+        #[arg(long, default_value_t = false)]
+        mock_sim: bool,
+        /// Number of model layers to offload to GPU in LlamaCppNative mode (0 = CPU only)
+        #[arg(long, default_value_t = 0)]
+        n_gpu_layers: i32,
         #[arg(long, default_value = "Q4_K_M")]
         quant: String,
         #[arg(long, default_value = "fixtures")]
         fixtures_dir: PathBuf,
         #[arg(long, default_value_t = true)]
         probe_gate: bool,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = false)]
         parquet: bool,
     },
     /// Query recorded tables (runs | steps | parameter_events | replays)
@@ -75,6 +90,15 @@ enum Commands {
         swap: Option<String>,
         #[arg(long, default_value_t = 1.0)]
         scale: f32,
+        /// Optional local GGUF model path for live C++ cb_eval activation patching
+        #[arg(long)]
+        model_path: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        n_gpu_layers: i32,
+        /// Optional external suite JSON (e.g. suites/eval_20.json) to resolve
+        /// case_id/regression-gate cases from, in addition to the built-in suite
+        #[arg(long)]
+        suite_file: Option<PathBuf>,
     },
     /// Diff two runs (e.g., FP16 baseline vs Q4_K_M quantized)
     Diff {
@@ -99,19 +123,53 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Trace {
             suite,
+            suite_file,
             model_path,
+            ollama_model,
+            ollama_addr,
+            mock_sim,
+            n_gpu_layers,
             quant,
             fixtures_dir,
             probe_gate,
             parquet,
         } => {
-            let cases = load_suite(&suite);
+            let mode = if mock_sim {
+                ExecutionMode::MockSim
+            } else if let Some(m) = ollama_model {
+                ExecutionMode::OllamaLive {
+                    model: m,
+                    addr: ollama_addr,
+                }
+            } else if !model_path.is_empty() && std::path::Path::new(&model_path).exists() {
+                ExecutionMode::LlamaCppNative
+            } else {
+                anyhow::bail!(
+                    "No real LLM configured. Pass --model-path <existing.gguf> (with --features link-hook-bridge), --ollama-model <name>, or --mock-sim for offline simulation."
+                );
+            };
+            let (cases, suite_label) = match &suite_file {
+                Some(p) => (
+                    load_suite_from_file(p)?,
+                    p.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("custom")
+                        .to_string(),
+                ),
+                None => (load_suite(&suite), suite),
+            };
             let cfg = AgentConfig {
-                model_path,
+                model_path: if model_path.is_empty() {
+                    mode.as_str().to_string()
+                } else {
+                    model_path
+                },
                 quant_level: quant,
-                prompt_suite_id: suite,
+                prompt_suite_id: suite_label,
                 fixtures_dir: Some(fixtures_dir),
                 enable_probe_gate: probe_gate,
+                mode,
+                n_gpu_layers,
             };
             let res = run_suite(&cfg, &cases)?;
             store.write_bundle(&res.run_id, &res.bundle)?;
@@ -185,6 +243,9 @@ fn main() -> Result<()> {
             intervention,
             swap,
             scale,
+            model_path,
+            n_gpu_layers,
+            suite_file,
         } => {
             let source_run_id = match run_id {
                 Some(r) => r,
@@ -214,6 +275,9 @@ fn main() -> Result<()> {
                 intervention_type,
                 swap_param,
                 scale_factor: scale,
+                model_path,
+                n_gpu_layers,
+                suite_file,
             })?;
             store.append_replay(&rec)?;
 

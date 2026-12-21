@@ -215,27 +215,14 @@ for table in ("runs", "steps", "parameter_events", "replays"):
     written.append(str(out))
 print("\n".join(written))
 "#;
-        let out = std::process::Command::new("python")
+        let python_bin = std::env::var("AFR_PYTHON").unwrap_or_else(|_| "python".to_string());
+        let output = std::process::Command::new(&python_bin)
             .arg("-c")
             .arg(py_script)
             .arg(&self.root)
             .arg(run_id)
-            .output();
-
-        let output = match out {
-            Ok(o) if o.status.success() => o,
-            _ => {
-                // Fallback to explicit Python 3.11 path on Windows if `python` isn't on PATH
-                let py311 = r"C:\Users\acer\AppData\Local\Programs\Python\Python311\python.exe";
-                std::process::Command::new(py311)
-                    .arg("-c")
-                    .arg(py_script)
-                    .arg(&self.root)
-                    .arg(run_id)
-                    .output()
-                    .context("failed to run python pyarrow for Parquet export")?
-            }
-        };
+            .output()
+            .with_context(|| format!("failed to invoke '{python_bin}' with pyarrow for Parquet export (set AFR_PYTHON or install python+pyarrow on PATH)"))?;
         if !output.status.success() {
             return Err(anyhow!(
                 "parquet export failed: {}",

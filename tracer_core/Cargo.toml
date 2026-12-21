@@ -16,8 +16,6 @@ path = "src/lib.rs"
 default = []
 # Enable when native libllama/libggml + hook_bridge DLL are built
 link-hook-bridge = []
-# Enable when Apache Arrow/Parquet & DuckDB crates are available
-parquet-duckdb = []
 
 [dependencies]
 anyhow = "1.0"

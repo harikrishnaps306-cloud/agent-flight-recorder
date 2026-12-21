@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  cpp-hook-bridge:
+    strategy:
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & build hook_bridge (standalone C++ tests)
+        run: |
+          cmake -S hook_bridge -B hook_bridge/build -DAFR_USE_FAST_LINKER=OFF
+          cmake --build hook_bridge/build --config Release
+      - name: Run C++ unit tests
+        run: ctest --test-dir hook_bridge/build -C Release --output-on-failure
+
+  rust-tracer-core:
+    strategy:
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit & integration tests
+        run: cargo test --manifest-path tracer_core/Cargo.toml
+      - name: Build release binary
+        run: cargo build --manifest-path tracer_core/Cargo.toml --release
+      - name: Run bench & 20-case eval suite (mock-sim)
+        run: |
+          cargo run --manifest-path tracer_core/Cargo.toml --release -- bench --iterations 1000
+          cargo run --manifest-path tracer_core/Cargo.toml --release -- trace --suite-file suites/eval_20.json --mock-sim --quant Q4_K_M
+
+  python-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Syntax check offline analysis scripts
+        run: python -m py_compile analysis/inspect_traces.py

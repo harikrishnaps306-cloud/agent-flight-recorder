@@ -314,6 +314,53 @@ fn is_valid_date_range(s: &str) -> bool {
     is_valid_iso_date(start) && is_valid_iso_date(end) && start <= end
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn strips_prefixes_and_stopwords_with_coercion_tracking() {
+        let v = validate_tool_call(
+            "query_records",
+            &json!({ "filter": "region:west", "date_range": "2026-10-01..2026-10-31", "limit": 5, "strict": true }),
+        );
+        assert!(v.valid);
+        assert_eq!(v.bound_args["filter"], "west");
+        assert!(v.params[0].coerced_or_defaulted);
+        assert_eq!(v.params[0].status, "coerced_strip_prefix");
+
+        let v2 = validate_tool_call("query_records", &json!({ "filter": "west region" }));
+        assert!(v2.valid);
+        assert_eq!(v2.bound_args["filter"], "west");
+        assert_eq!(v2.params[0].status, "coerced_strip_stopwords");
+    }
+
+    #[test]
+    fn rejects_invalid_calendar_date_range_and_oob_score() {
+        let bad_date = validate_tool_call(
+            "query_records",
+            &json!({ "filter": "billing", "date_range": "2026-13-45..2026-99-99" }),
+        );
+        assert!(!bad_date.valid);
+        assert!(bad_date.status.contains("invalid calendar date_range"));
+
+        let bad_score = validate_tool_call(
+            "filter_dataset",
+            &json!({ "field": "score", "operator": "gt", "threshold": 1.5 }),
+        );
+        assert!(!bad_score.valid);
+        assert!(bad_score.status.contains("out of bounds"));
+
+        let bad_upd = validate_tool_call(
+            "update_entry",
+            &json!({ "entry_id": "rec-101", "field": "status", "new_value": 42 }),
+        );
+        assert!(!bad_upd.valid);
+        assert!(bad_upd.status.contains("type/bounds mismatch"));
+    }
+}
+
 fn validate_filter_dataset(obj: &Map<String, Value>) -> CallValidation {
     let mut bound = Map::new();
     let mut params = Vec::new();
@@ -496,16 +543,35 @@ fn validate_update_entry(obj: &Map<String, Value>) -> CallValidation {
         }
     }
 
+    let target_field = bound.get("field").and_then(|v| v.as_str()).unwrap_or("").to_string();
     match obj.get("new_value") {
         Some(v) if !v.is_null() => {
+            let type_ok = match target_field.as_str() {
+                "status" | "region" | "category" => v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false),
+                "score" => v.as_f64().map(|n| (0.0..=1.0).contains(&n)).unwrap_or(false),
+                "amount" => v.as_f64().map(|n| (0.0..=10_000.0).contains(&n)).unwrap_or(false),
+                _ => true,
+            };
             bound.insert("new_value".into(), v.clone());
-            params.push(ParamValidation {
-                param_name: "new_value".into(),
-                raw_value: v.clone(),
-                bound_value: v.clone(),
-                coerced_or_defaulted: false,
-                status: "ok".into(),
-            });
+            if type_ok {
+                params.push(ParamValidation {
+                    param_name: "new_value".into(),
+                    raw_value: v.clone(),
+                    bound_value: v.clone(),
+                    coerced_or_defaulted: false,
+                    status: "ok".into(),
+                });
+            } else {
+                ok = false;
+                err_msg = format!("type/bounds mismatch for new_value on field '{target_field}'");
+                params.push(ParamValidation {
+                    param_name: "new_value".into(),
+                    raw_value: v.clone(),
+                    bound_value: v.clone(),
+                    coerced_or_defaulted: false,
+                    status: "schema_error:type_mismatch".into(),
+                });
+            }
         }
         _ => {
             ok = false;

@@ -33,6 +33,7 @@ add_library(afr_hook_bridge SHARED
   src/afr_metrics.cpp
   src/afr_cb_eval.cpp
   src/afr_bridge_c_api.cpp
+  src/afr_llama_runner.cpp
 )
 
 target_include_directories(afr_hook_bridge
@@ -45,6 +46,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 elseif(MSVC)
   target_compile_options(afr_hook_bridge PRIVATE /O2 /W4)
 endif()
+
+enable_testing()
+add_executable(afr_cpp_tests tests/afr_cpp_tests.cpp)
+target_include_directories(afr_cpp_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(afr_cpp_tests PRIVATE afr_hook_bridge)
+add_test(NAME afr_cpp_tests COMMAND afr_cpp_tests)
 
 if(AFR_WITH_LLAMA)
   # Locate llama.cpp / ggml v1.0+ installation via CMAKE_PREFIX_PATH or LLAMA_DIR

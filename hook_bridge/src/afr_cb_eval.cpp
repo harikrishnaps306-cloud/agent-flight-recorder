@@ -95,31 +95,45 @@ static bool afr_ggml_cb_eval(struct ggml_tensor* t, bool ask, void* user_data) {
                 std::strncmp(name, "result_output", 13) == 0);
     }
 
-    /* Post-evaluation: compute compact L2 norm on CPU-visible fp32 tensor slice */
+    /* Post-evaluation: compute compact L2 norm on the last (decision) token's fp32 row */
     float norm_sq = 0.0f;
-    if (t->type == GGML_TYPE_F32 && t->data != nullptr) {
+    const float* auto_logits = nullptr;
+    size_t auto_vocab = 0;
+    int64_t last_row_off = 0;
+    int64_t row_len = 0;
+
+    if (t->type == GGML_TYPE_F32 && t->data != nullptr && t->ne[0] > 0) {
         const auto* data = static_cast<const float*>(t->data);
         const int64_t n = t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3];
-        const int64_t cap = n < 4096 ? n : 4096;
-        for (int64_t i = 0; i < cap; ++i) {
-            norm_sq += data[i] * data[i];
+        const int64_t n_rows = n / t->ne[0];
+        last_row_off = (n_rows > 1) ? (n_rows - 1) * t->ne[0] : 0;
+        row_len = t->ne[0] < 4096 ? t->ne[0] : 4096;
+        for (int64_t i = 0; i < row_len; ++i) {
+            const float v = data[last_row_off + i];
+            norm_sq += v * v;
+        }
+        /* When cb_eval intercepts `result_output`, capture real vocabulary logits automatically */
+        if (std::strncmp(t->name, "result_output", 13) == 0) {
+            auto_logits = data + last_row_off;
+            auto_vocab = static_cast<size_t>(t->ne[0]);
         }
     }
+
     uint16_t layer_idx = 0;
     if (std::strncmp(t->name, "l_out-", 6) == 0) {
         layer_idx = static_cast<uint16_t>(std::atoi(t->name + 6));
+    } else if (std::strncmp(t->name, "result_output", 13) == 0) {
+        layer_idx = 999; /* Output head sentinel */
     }
 
-    /* Live conservative activation patching on targeted layer during decode */
+    /* Live conservative activation patching on the last (decision) token's slice */
     if (state->patch_active.load(std::memory_order_acquire) &&
         state->patch_layer.load(std::memory_order_relaxed) == layer_idx &&
-        t->type == GGML_TYPE_F32 && t->data != nullptr) {
+        t->type == GGML_TYPE_F32 && t->data != nullptr && row_len > 0) {
         const float scale = state->patch_scale.load(std::memory_order_relaxed);
-        auto* mut_data = static_cast<float*>(t->data);
-        const int64_t n = t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3];
-        const int64_t cap = n < 4096 ? n : 4096;
+        auto* mut_data = static_cast<float*>(t->data) + last_row_off;
         norm_sq = 0.0f;
-        for (int64_t i = 0; i < cap; ++i) {
+        for (int64_t i = 0; i < row_len; ++i) {
             mut_data[i] *= scale;
             norm_sq += mut_data[i] * mut_data[i];
         }
@@ -127,7 +141,9 @@ static bool afr_ggml_cb_eval(struct ggml_tensor* t, bool ask, void* user_data) {
 
     /* Mark graph-reuse pass=1 conservatively when seq > 0 on same step */
     const uint8_t is_reuse = (state->seq.load(std::memory_order_relaxed) > 0) ? 1 : 0;
-    record_layer_event(state, layer_idx, nullptr, nullptr, 0, std::sqrt(norm_sq), is_reuse);
+    record_layer_event(
+        state, layer_idx, auto_logits, nullptr, auto_vocab, std::sqrt(norm_sq), is_reuse
+    );
     return true;
 }
 

@@ -83,8 +83,11 @@ def test_semantic_provenance_probe() -> None:
     print(f"[PASS] semantic provenance divergence (all-MiniLM-L6-v2): clean={clean_div:+.4f}, subtle_poison={poison_div:+.4f}")
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
 def test_cpp_hook_bridge_dll() -> None:
-    dll_dir = r"C:\Users\acer\.gemini\antigravity\scratch\agent-flight-recorder\hook_bridge\build"
+    dll_dir = str(REPO_ROOT / "hook_bridge" / "build")
     llama_bin = r"C:\tools\llama.cpp\build\bin"
     if not os.path.exists(os.path.join(dll_dir, "afr_hook_bridge.dll")):
         print("[SKIP] afr_hook_bridge.dll not found")
@@ -99,7 +102,7 @@ def test_cpp_hook_bridge_dll() -> None:
 
 
 def test_pytorch_cuda_hooks() -> None:
-    out_dir = Path(r"C:\Users\acer\.gemini\antigravity\scratch\agent-flight-recorder\traces_heavy")
+    out_dir = REPO_ROOT / "traces_heavy"
     out_dir.mkdir(parents=True, exist_ok=True)
     rep = run_pytorch_forward_hooks(out_dir, 9999999999)
     assert rep["captured_events"] == 16
