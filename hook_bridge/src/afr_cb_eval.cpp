@@ -6,6 +6,7 @@
 
 #if defined(AFR_HAS_LLAMA)
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "llama.h"
 #endif
 
@@ -95,27 +96,34 @@ static bool afr_ggml_cb_eval(struct ggml_tensor* t, bool ask, void* user_data) {
                 std::strncmp(name, "result_output", 13) == 0);
     }
 
-    /* Post-evaluation: compute compact L2 norm on the last (decision) token's fp32 row */
+    /*
+     * Post-evaluation: compute compact L2 norm on the last (decision) token's fp32 row.
+     * Tensor memory may be host- or device-resident (CUDA/other GPU backends); t->data is
+     * then a device pointer that must never be dereferenced from host code. Route every
+     * read/write through ggml_backend_tensor_get/set, which copy correctly for either case.
+     */
     float norm_sq = 0.0f;
+    float row_buf[4096];
     const float* auto_logits = nullptr;
     size_t auto_vocab = 0;
     int64_t last_row_off = 0;
     int64_t row_len = 0;
+    bool have_row = false;
 
     if (t->type == GGML_TYPE_F32 && t->data != nullptr && t->ne[0] > 0) {
-        const auto* data = static_cast<const float*>(t->data);
         const int64_t n = t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3];
         const int64_t n_rows = n / t->ne[0];
         last_row_off = (n_rows > 1) ? (n_rows - 1) * t->ne[0] : 0;
         row_len = t->ne[0] < 4096 ? t->ne[0] : 4096;
+        ggml_backend_tensor_get(t, row_buf, last_row_off * sizeof(float), row_len * sizeof(float));
+        have_row = true;
         for (int64_t i = 0; i < row_len; ++i) {
-            const float v = data[last_row_off + i];
-            norm_sq += v * v;
+            norm_sq += row_buf[i] * row_buf[i];
         }
         /* When cb_eval intercepts `result_output`, capture real vocabulary logits automatically */
         if (std::strncmp(t->name, "result_output", 13) == 0) {
-            auto_logits = data + last_row_off;
-            auto_vocab = static_cast<size_t>(t->ne[0]);
+            auto_logits = row_buf;
+            auto_vocab = static_cast<size_t>(row_len);
         }
     }
 
@@ -129,14 +137,15 @@ static bool afr_ggml_cb_eval(struct ggml_tensor* t, bool ask, void* user_data) {
     /* Live conservative activation patching on the last (decision) token's slice */
     if (state->patch_active.load(std::memory_order_acquire) &&
         state->patch_layer.load(std::memory_order_relaxed) == layer_idx &&
-        t->type == GGML_TYPE_F32 && t->data != nullptr && row_len > 0) {
+        t->type == GGML_TYPE_F32 && t->data != nullptr && have_row && row_len > 0) {
         const float scale = state->patch_scale.load(std::memory_order_relaxed);
-        auto* mut_data = static_cast<float*>(t->data) + last_row_off;
         norm_sq = 0.0f;
         for (int64_t i = 0; i < row_len; ++i) {
-            mut_data[i] *= scale;
-            norm_sq += mut_data[i] * mut_data[i];
+            row_buf[i] *= scale;
+            norm_sq += row_buf[i] * row_buf[i];
         }
+        ggml_backend_tensor_set(t, row_buf, last_row_off * sizeof(float), row_len * sizeof(float));
+        /* auto_logits aliases row_buf, so a patched result_output stays aligned with the write-back */
     }
 
     /* Mark graph-reuse pass=1 conservatively when seq > 0 on same step */

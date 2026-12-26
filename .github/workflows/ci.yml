@@ -46,4 +46,4 @@ jobs:
         with:
           python-version: "3.11"
       - name: Syntax check offline analysis scripts
-        run: python -m py_compile analysis/inspect_traces.py
+        run: python -m py_compile analysis/*.py

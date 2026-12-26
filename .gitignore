@@ -4,6 +4,7 @@ tracer_core/target/
 
 # C / C++ / CMake / Ninja
 hook_bridge/build/
+hook_bridge/build_*/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake

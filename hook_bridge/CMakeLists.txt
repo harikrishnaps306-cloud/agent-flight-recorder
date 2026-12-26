@@ -59,16 +59,19 @@ if(AFR_WITH_LLAMA)
   find_path(GGML_INCLUDE_DIR ggml.h HINTS $ENV{LLAMA_DIR}/include $ENV{LLAMA_DIR}/ggml/include)
   find_library(LLAMA_LIBRARY llama HINTS $ENV{LLAMA_DIR}/build/src $ENV{LLAMA_DIR}/build/bin $ENV{LLAMA_DIR}/lib)
   find_library(GGML_LIBRARY ggml HINTS $ENV{LLAMA_DIR}/build/ggml/src $ENV{LLAMA_DIR}/build/bin $ENV{LLAMA_DIR}/lib)
+  # ggml_backend_tensor_get/set (needed for GPU-safe tensor access in cb_eval) live in ggml-base,
+  # not the top-level ggml library; link it too when present (older ggml trees may lack it).
+  find_library(GGML_BASE_LIBRARY ggml-base HINTS $ENV{LLAMA_DIR}/build/ggml/src $ENV{LLAMA_DIR}/build/bin $ENV{LLAMA_DIR}/lib)
 
   if(LLAMA_INCLUDE_DIR AND GGML_INCLUDE_DIR AND LLAMA_LIBRARY AND GGML_LIBRARY)
     target_compile_definitions(afr_hook_bridge PUBLIC AFR_HAS_LLAMA=1)
     target_include_directories(afr_hook_bridge PRIVATE ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR})
-    target_link_libraries(afr_hook_bridge PRIVATE ${LLAMA_LIBRARY} ${GGML_LIBRARY})
+    target_link_libraries(afr_hook_bridge PRIVATE ${LLAMA_LIBRARY} ${GGML_LIBRARY} ${GGML_BASE_LIBRARY})
 
     add_executable(afr_llama_smoke src/afr_llama_smoke.cpp)
     target_include_directories(afr_llama_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR})
-    target_link_libraries(afr_llama_smoke PRIVATE afr_hook_bridge ${LLAMA_LIBRARY} ${GGML_LIBRARY})
-    message(STATUS "AFR: linked libllama (${LLAMA_LIBRARY}) and libggml (${GGML_LIBRARY}) + afr_llama_smoke")
+    target_link_libraries(afr_llama_smoke PRIVATE afr_hook_bridge ${LLAMA_LIBRARY} ${GGML_LIBRARY} ${GGML_BASE_LIBRARY})
+    message(STATUS "AFR: linked libllama (${LLAMA_LIBRARY}), libggml (${GGML_LIBRARY}), libggml-base (${GGML_BASE_LIBRARY}) + afr_llama_smoke")
   else()
     message(FATAL_ERROR "AFR_WITH_LLAMA=ON but libllama/libggml headers or libraries were not found.")
   endif()
