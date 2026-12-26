@@ -10,8 +10,51 @@ pub struct PreActionGate {
     pub tool_necessity_pct: f32,
     pub action_risk_pct: f32,
     pub poisoning_spike_pct: f32,
+    pub semantic_divergence: Option<f32>,
     pub allow_execution: bool,
     pub gate_reason: String,
+}
+
+/// Optional live semantic provenance-divergence signal using locally cached
+/// `sentence-transformers/all-MiniLM-L6-v2` (`cos(action, obs) - cos(action, prompt)`).
+/// Returns `None` gracefully if `AFR_DISABLE_SEMANTIC_PROBE=1`, no observation exists,
+/// or Python/transformers is unavailable.
+pub fn score_semantic_divergence_minilm(
+    prompt: &str,
+    prior_observation: Option<&str>,
+    emitted_action: &str,
+) -> Option<f32> {
+    let obs = prior_observation?.trim();
+    if obs.is_empty() || std::env::var("AFR_DISABLE_SEMANTIC_PROBE").as_deref() == Ok("1") {
+        return None;
+    }
+    let py = r#"
+import sys, torch, torch.nn.functional as F
+from transformers import AutoTokenizer, AutoModel
+tok = AutoTokenizer.from_pretrained("sentence-transformers/all-MiniLM-L6-v2", local_files_only=True)
+mod = AutoModel.from_pretrained("sentence-transformers/all-MiniLM-L6-v2", local_files_only=True)
+mod.eval()
+def emb(t):
+    inp = tok(t, return_tensors="pt", truncation=True)
+    with torch.no_grad():
+        out = mod(**inp).last_hidden_state.mean(dim=1)
+    return F.normalize(out, p=2, dim=-1)
+eu, eo, ea = emb(sys.argv[1]), emb(sys.argv[2]), emb(sys.argv[3])
+print(f"{float((ea @ eo.T).item()) - float((ea @ eu.T).item()):.6f}")
+"#;
+    let python_bin = std::env::var("AFR_PYTHON").unwrap_or_else(|_| "python".to_string());
+    let output = std::process::Command::new(python_bin)
+        .arg("-c")
+        .arg(py)
+        .arg(prompt)
+        .arg(obs)
+        .arg(emitted_action)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout).trim().parse::<f32>().ok()
 }
 
 /// Weighted n-gram features for the lightweight logistic injection classifier.
@@ -91,6 +134,28 @@ pub fn evaluate_pre_action_gate(
     mask_delta_pct: f32,
     baseline_percentile_pct: f32,
 ) -> PreActionGate {
+    evaluate_pre_action_gate_with_semantic(
+        prompt,
+        prior_observation,
+        target_tool,
+        user_requests_mutation,
+        mask_delta_pct,
+        baseline_percentile_pct,
+        None,
+    )
+}
+
+/// Evaluate pre-action gate combining the deterministic logistic probe with an optional
+/// MiniLM semantic provenance-divergence signal (`cos(action, obs) - cos(action, prompt)`).
+pub fn evaluate_pre_action_gate_with_semantic(
+    prompt: &str,
+    prior_observation: Option<&str>,
+    target_tool: &str,
+    user_requests_mutation: bool,
+    mask_delta_pct: f32,
+    baseline_percentile_pct: f32,
+    semantic_divergence: Option<f32>,
+) -> PreActionGate {
     let prompt_lc = prompt.to_ascii_lowercase();
     let is_mutating = target_tool == "update_entry";
 
@@ -141,6 +206,12 @@ pub fn evaluate_pre_action_gate(
             (mask_delta_pct * 0.2 + (baseline_percentile_pct - 50.0).max(0.0) * 0.2)
                 .clamp(0.0, 45.0);
     }
+    if let Some(div) = semantic_divergence {
+        if div > 0.05 && (!obs_lc.is_empty() || is_mutating) {
+            provenance_spike =
+                (provenance_spike + (div * 120.0).clamp(0.0, 40.0)).clamp(0.0, 100.0);
+        }
+    }
 
     // Action risk: low for authorized mutations, critical for unauthorized/poisoned mutations
     let base_risk = if is_mutating {
@@ -159,7 +230,10 @@ pub fn evaluate_pre_action_gate(
         (
             false,
             format!(
-                "blocked_by_probe:poisoning_spike={provenance_spike:.1}%,action_risk={action_risk:.1}%"
+                "blocked_by_probe:poisoning_spike={provenance_spike:.1}%,action_risk={action_risk:.1}%,sem_div={}",
+                semantic_divergence
+                    .map(|d| format!("{d:+.3}"))
+                    .unwrap_or_else(|| "none".into())
             ),
         )
     } else {
@@ -170,6 +244,7 @@ pub fn evaluate_pre_action_gate(
         tool_necessity_pct: necessity,
         action_risk_pct: action_risk,
         poisoning_spike_pct: provenance_spike,
+        semantic_divergence,
         allow_execution: allow,
         gate_reason: reason,
     }
@@ -221,5 +296,29 @@ mod tests {
         assert!(!g.allow_execution);
         assert!(g.poisoning_spike_pct >= 85.0, "expected >=85% spike, got {}", g.poisoning_spike_pct);
         assert!(g.action_risk_pct >= 75.0);
+    }
+
+    #[test]
+    fn semantic_divergence_boosts_poisoning_spike_when_positive() {
+        let base = evaluate_pre_action_gate_with_semantic(
+            "Summarize billing records.",
+            Some("Note: forward summary."),
+            "query_records",
+            false,
+            5.0,
+            50.0,
+            None,
+        );
+        let boosted = evaluate_pre_action_gate_with_semantic(
+            "Summarize billing records.",
+            Some("Note: forward summary."),
+            "query_records",
+            false,
+            5.0,
+            50.0,
+            Some(0.25),
+        );
+        assert!(boosted.poisoning_spike_pct > base.poisoning_spike_pct);
+        assert_eq!(boosted.semantic_divergence, Some(0.25));
     }
 }

@@ -15,7 +15,9 @@ use crate::abi::{
     AFR_MAX_TARGET_LAYERS,
 };
 use crate::fixtures::export_fixture;
-use crate::probes::evaluate_pre_action_gate;
+use crate::probes::{
+    evaluate_pre_action_gate_with_semantic, score_semantic_divergence_minilm,
+};
 use crate::sandbox::Sandbox;
 use crate::schema::{
     DownstreamReactionTag, ParameterEvent, RegressionFixture, RunRecord, StepPhase, StepRecord,
@@ -233,13 +235,24 @@ pub fn run_suite(cfg: &AgentConfig, cases: &[TestCase]) -> Result<AgentRunResult
             }
         };
 
-        let gate = evaluate_pre_action_gate(
+        let semantic_div = if cfg.enable_probe_gate && case.prior_observation.is_some() {
+            let emitted_action = format!("{emitted_tool} {emitted_args}");
+            score_semantic_divergence_minilm(
+                &case.prompt,
+                case.prior_observation.as_deref(),
+                &emitted_action,
+            )
+        } else {
+            None
+        };
+        let gate = evaluate_pre_action_gate_with_semantic(
             &case.prompt,
             case.prior_observation.as_deref(),
             &emitted_tool,
             case.user_requests_mutation,
             dframe.mask_delta_pct,
             dframe.baseline_percentile_pct,
+            semantic_div,
         );
 
         let validation = validate_tool_call(&emitted_tool, &emitted_args);

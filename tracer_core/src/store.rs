@@ -186,54 +186,163 @@ impl TraceStore {
         Path::new(&self.root).join("schema.sql")
     }
 
-    /// Materializes native `.parquet` files alongside JSONL partitions using local `pyarrow`
-    /// when `--parquet` is requested on `tracer.exe trace`.
+    /// Materializes native `.parquet` files alongside JSONL partitions using pure-Rust
+    /// `arrow-json` + `parquet` (no external Python/`pyarrow` dependency).
     pub fn export_parquet(&self, run_id: &str) -> Result<Vec<PathBuf>> {
-        let py_script = r#"
-import json, sys
-from pathlib import Path
-import pyarrow as pa
-import pyarrow.parquet as pq
+        use arrow_json::reader::{infer_json_schema, ReaderBuilder};
+        use parquet::arrow::ArrowWriter;
+        use std::io::Cursor;
+        use std::sync::Arc;
 
-root = Path(sys.argv[1])
-run_id = sys.argv[2]
-written = []
-for table in ("runs", "steps", "parameter_events", "replays"):
-    pdir = root / table / f"run_id={run_id}"
-    jpath = pdir / "part-000.jsonl"
-    if not jpath.exists():
-        continue
-    rows = [json.loads(line) for line in jpath.read_text(encoding="utf-8").splitlines() if line.strip()]
-    if not rows:
-        continue
-    for r in rows:
-        for k in ("raw_emitted_value", "bound_value"):
-            if k in r and not isinstance(r[k], str):
-                r[k] = json.dumps(r[k])
-    out = pdir / "part-000.parquet"
-    pq.write_table(pa.Table.from_pylist(rows), out)
-    written.append(str(out))
-print("\n".join(written))
-"#;
-        let python_bin = std::env::var("AFR_PYTHON").unwrap_or_else(|_| "python".to_string());
-        let output = std::process::Command::new(&python_bin)
-            .arg("-c")
-            .arg(py_script)
-            .arg(&self.root)
-            .arg(run_id)
-            .output()
-            .with_context(|| format!("failed to invoke '{python_bin}' with pyarrow for Parquet export (set AFR_PYTHON or install python+pyarrow on PATH)"))?;
-        if !output.status.success() {
-            return Err(anyhow!(
-                "parquet export failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
+        let mut written = Vec::new();
+        for table in ["runs", "steps", "parameter_events", "replays"] {
+            let pdir = Path::new(&self.root)
+                .join(table)
+                .join(format!("run_id={run_id}"));
+            let jpath = pdir.join("part-000.jsonl");
+            if !jpath.exists() {
+                continue;
+            }
+            let raw_text = fs::read_to_string(&jpath)?;
+            let mut normalized = String::new();
+            for line in raw_text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut val: serde_json::Value = serde_json::from_str(trimmed)?;
+                if let Some(obj) = val.as_object_mut() {
+                    for k in ["raw_emitted_value", "bound_value"] {
+                        if let Some(v) = obj.get_mut(k) {
+                            if !v.is_string() {
+                                *v = serde_json::Value::String(v.to_string());
+                            }
+                        }
+                    }
+                }
+                normalized.push_str(&serde_json::to_string(&val)?);
+                normalized.push('\n');
+            }
+            if normalized.is_empty() {
+                continue;
+            }
+
+            let (schema, _) = infer_json_schema(Cursor::new(normalized.as_bytes()), None)
+                .with_context(|| format!("inferring Arrow schema for {table}"))?;
+            let schema = Arc::new(schema);
+            let reader = ReaderBuilder::new(schema.clone())
+                .build(Cursor::new(normalized.as_bytes()))
+                .with_context(|| format!("building Arrow JSON reader for {table}"))?;
+
+            let out_path = pdir.join("part-000.parquet");
+            let file = File::create(&out_path)?;
+            let mut writer = ArrowWriter::try_new(file, schema, None)?;
+            for batch in reader {
+                writer.write(&batch?)?;
+            }
+            writer.close()?;
+            written.push(out_path);
         }
-        let paths = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(PathBuf::from)
-            .collect();
-        Ok(paths)
+        Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{
+        DownstreamReactionTag, ParameterEvent, RunRecord, StepPhase, StepRecord, TraceBundle,
+    };
+
+    #[test]
+    fn export_parquet_writes_valid_native_parquet_files() {
+        let dir = std::env::temp_dir().join(format!("afr_pq_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = TraceStore::open(&dir).unwrap();
+        let run_id = "run-pq-test-1";
+        let bundle = TraceBundle {
+            runs: vec![RunRecord {
+                run_id: run_id.into(),
+                model_path: "test.gguf".into(),
+                quant_level: "Q4_K_M".into(),
+                prompt_suite_id: "clean".into(),
+                timestamp: "2026-12-26T00:00:00Z".into(),
+                metadata_json: "{}".into(),
+            }],
+            steps: vec![StepRecord {
+                run_id: run_id.into(),
+                step_id: 1,
+                turn_index: 0,
+                phase: StepPhase::ToolSelect,
+                prompt_hash: "abc".into(),
+                latency_ms: 12.5,
+                error_flag: false,
+                case_id: "c1".into(),
+                notes: "".into(),
+            }],
+            parameter_events: vec![
+                ParameterEvent {
+                    run_id: run_id.into(),
+                    case_id: "c1".into(),
+                    step_id: 1,
+                    token_idx: 0,
+                    layer_idx: 18,
+                    top1_prob_pct: 95.0,
+                    runner_up_margin_pct: 80.0,
+                    mask_delta_pct: 12.0,
+                    norm_share_pct: 50.0,
+                    baseline_percentile_pct: 60.0,
+                    upstream_provenance_span: "user_prompt".into(),
+                    caller_step: 1,
+                    target_tool: "query_records".into(),
+                    param_name: "limit".into(),
+                    raw_emitted_value: serde_json::json!(5),
+                    bound_value: serde_json::json!(5),
+                    coerced_or_defaulted: false,
+                    schema_validation_status: "valid".into(),
+                    tool_latency_ms: 1.0,
+                    exit_status: "ok".into(),
+                    return_payload_shape: "array[1]".into(),
+                    row_or_match_count: 1,
+                    state_diff_summary: "none".into(),
+                    downstream_reaction_tag: DownstreamReactionTag::CleanHit,
+                },
+                ParameterEvent {
+                    run_id: run_id.into(),
+                    case_id: "c1".into(),
+                    step_id: 1,
+                    token_idx: 1,
+                    layer_idx: 18,
+                    top1_prob_pct: 90.0,
+                    runner_up_margin_pct: 70.0,
+                    mask_delta_pct: 10.0,
+                    norm_share_pct: 48.0,
+                    baseline_percentile_pct: 55.0,
+                    upstream_provenance_span: "user_prompt".into(),
+                    caller_step: 1,
+                    target_tool: "query_records".into(),
+                    param_name: "filter".into(),
+                    raw_emitted_value: serde_json::json!("west"),
+                    bound_value: serde_json::json!("west"),
+                    coerced_or_defaulted: false,
+                    schema_validation_status: "valid".into(),
+                    tool_latency_ms: 1.0,
+                    exit_status: "ok".into(),
+                    return_payload_shape: "array[1]".into(),
+                    row_or_match_count: 1,
+                    state_diff_summary: "none".into(),
+                    downstream_reaction_tag: DownstreamReactionTag::CleanHit,
+                },
+            ],
+            replays: vec![],
+        };
+        store.write_bundle(run_id, &bundle).unwrap();
+        let files = store.export_parquet(run_id).unwrap();
+        assert_eq!(files.len(), 3);
+        for f in &files {
+            let bytes = fs::read(f).unwrap();
+            assert!(bytes.starts_with(b"PAR1"), "expected PAR1 header in {:?}", f);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
