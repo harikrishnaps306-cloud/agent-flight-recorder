@@ -54,14 +54,30 @@ target_link_libraries(afr_cpp_tests PRIVATE afr_hook_bridge)
 add_test(NAME afr_cpp_tests COMMAND afr_cpp_tests)
 
 if(AFR_WITH_LLAMA)
-  # Locate llama.cpp / ggml v1.0+ installation via CMAKE_PREFIX_PATH or LLAMA_DIR
+  # Locate llama.cpp / ggml v1.0+ installation via CMAKE_PREFIX_PATH or LLAMA_DIR.
+  # LLAMA_BUILD_SUBDIR selects which build tree under LLAMA_DIR to link against
+  # (e.g. "build" for a plain CPU build, "build_cuda" for one configured with
+  # -DGGML_CUDA=ON), so a GPU build doesn't need manual -D*_LIBRARY overrides.
+  set(LLAMA_BUILD_SUBDIR "build" CACHE STRING "llama.cpp build subdir under LLAMA_DIR to link (e.g. build_cuda)")
   find_path(LLAMA_INCLUDE_DIR llama.h HINTS $ENV{LLAMA_DIR}/include)
   find_path(GGML_INCLUDE_DIR ggml.h HINTS $ENV{LLAMA_DIR}/include $ENV{LLAMA_DIR}/ggml/include)
-  find_library(LLAMA_LIBRARY llama HINTS $ENV{LLAMA_DIR}/build/src $ENV{LLAMA_DIR}/build/bin $ENV{LLAMA_DIR}/lib)
-  find_library(GGML_LIBRARY ggml HINTS $ENV{LLAMA_DIR}/build/ggml/src $ENV{LLAMA_DIR}/build/bin $ENV{LLAMA_DIR}/lib)
+  find_library(LLAMA_LIBRARY llama HINTS
+    $ENV{LLAMA_DIR}/${LLAMA_BUILD_SUBDIR}/src $ENV{LLAMA_DIR}/${LLAMA_BUILD_SUBDIR}/bin
+    $ENV{LLAMA_DIR}/build/src $ENV{LLAMA_DIR}/build/bin
+    $ENV{LLAMA_DIR}/build_cuda/src $ENV{LLAMA_DIR}/build_cuda/bin
+    $ENV{LLAMA_DIR}/lib)
+  find_library(GGML_LIBRARY ggml HINTS
+    $ENV{LLAMA_DIR}/${LLAMA_BUILD_SUBDIR}/ggml/src $ENV{LLAMA_DIR}/${LLAMA_BUILD_SUBDIR}/bin
+    $ENV{LLAMA_DIR}/build/ggml/src $ENV{LLAMA_DIR}/build/bin
+    $ENV{LLAMA_DIR}/build_cuda/ggml/src $ENV{LLAMA_DIR}/build_cuda/bin
+    $ENV{LLAMA_DIR}/lib)
   # ggml_backend_tensor_get/set (needed for GPU-safe tensor access in cb_eval) live in ggml-base,
   # not the top-level ggml library; link it too when present (older ggml trees may lack it).
-  find_library(GGML_BASE_LIBRARY ggml-base HINTS $ENV{LLAMA_DIR}/build/ggml/src $ENV{LLAMA_DIR}/build/bin $ENV{LLAMA_DIR}/lib)
+  find_library(GGML_BASE_LIBRARY ggml-base HINTS
+    $ENV{LLAMA_DIR}/${LLAMA_BUILD_SUBDIR}/ggml/src $ENV{LLAMA_DIR}/${LLAMA_BUILD_SUBDIR}/bin
+    $ENV{LLAMA_DIR}/build/ggml/src $ENV{LLAMA_DIR}/build/bin
+    $ENV{LLAMA_DIR}/build_cuda/ggml/src $ENV{LLAMA_DIR}/build_cuda/bin
+    $ENV{LLAMA_DIR}/lib)
 
   if(LLAMA_INCLUDE_DIR AND GGML_INCLUDE_DIR AND LLAMA_LIBRARY AND GGML_LIBRARY)
     target_compile_definitions(afr_hook_bridge PUBLIC AFR_HAS_LLAMA=1)

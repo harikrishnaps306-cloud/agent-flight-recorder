@@ -114,6 +114,16 @@ enum Commands {
         #[arg(long, default_value_t = 10000)]
         iterations: usize,
     },
+    /// Run arbitrary SQL against the store's JSONL partitions via an embedded
+    /// DuckDB engine (same views as schema.sql: runs/steps/parameter_events/
+    /// replays/v_attribution_chain) -- no external duckdb CLI or Python needed.
+    /// Requires building with --features embedded-sql.
+    #[cfg(feature = "embedded-sql")]
+    Sql {
+        query: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -360,6 +370,29 @@ fn main() -> Result<()> {
             println!("  Total time     : {:.2} ms", elapsed.as_secs_f64() * 1000.0);
             println!("  Per decision   : {:.1} ns", ns_per_op);
             println!("  Written/Dropped: {}/{}", rb.written(), rb.dropped());
+        }
+        #[cfg(feature = "embedded-sql")]
+        Commands::Sql { query, json } => {
+            let rows = store.run_sql(&query)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if rows.is_empty() {
+                println!("(0 rows)");
+            } else {
+                let cols: Vec<String> = rows[0]
+                    .as_object()
+                    .map(|o| o.keys().cloned().collect())
+                    .unwrap_or_default();
+                println!("{}", cols.join(" | "));
+                for row in &rows {
+                    let line: Vec<String> = cols
+                        .iter()
+                        .map(|c| row.get(c).map(|v| v.to_string()).unwrap_or_default())
+                        .collect();
+                    println!("{}", line.join(" | "));
+                }
+                println!("({} rows)", rows.len());
+            }
         }
     }
 

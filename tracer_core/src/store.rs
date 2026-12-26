@@ -245,6 +245,81 @@ impl TraceStore {
         }
         Ok(written)
     }
+
+    /// Runs arbitrary SQL against this store's JSONL partitions using an embedded
+    /// in-process DuckDB engine (via the `duckdb` crate's `bundled` feature) -- no
+    /// external `duckdb` CLI or Python binding required. Applies the same view
+    /// definitions as `schema.sql` (runs/steps/parameter_events/replays plus
+    /// `v_attribution_chain`) so queries can reference those names directly.
+    /// Returns each result row as a JSON object keyed by column name.
+    #[cfg(feature = "embedded-sql")]
+    pub fn run_sql(&self, query: &str) -> Result<Vec<Value>> {
+        use duckdb::Connection;
+
+        let conn = Connection::open_in_memory()
+            .context("opening in-memory embedded DuckDB connection")?;
+        conn.execute_batch(&format!("SET FILE_SEARCH_PATH='{}';", self.root.display()))
+            .context("setting DuckDB file search path")?;
+        let original_dir = std::env::current_dir().ok();
+        std::env::set_current_dir(&self.root)
+            .with_context(|| format!("entering store root {}", self.root.display()))?;
+        let ddl_result = conn
+            .execute_batch(DUCKDB_SCHEMA_SQL)
+            .context("creating DuckDB views over JSONL partitions");
+        if let Some(dir) = &original_dir {
+            let _ = std::env::set_current_dir(dir);
+        }
+        ddl_result?;
+
+        let mut stmt = conn.prepare(query).context("preparing SQL query")?;
+        let col_names: Vec<String> = stmt.column_names();
+        let rows_iter = stmt
+            .query_map([], |row| {
+                let mut obj = serde_json::Map::new();
+                for (i, name) in col_names.iter().enumerate() {
+                    let v: duckdb::types::Value = row.get(i)?;
+                    obj.insert(name.clone(), duckdb_value_to_json(v));
+                }
+                Ok(Value::Object(obj))
+            })
+            .context("executing SQL query")?;
+
+        let mut out = Vec::new();
+        for row in rows_iter {
+            out.push(row.context("reading SQL result row")?);
+        }
+        Ok(out)
+    }
+}
+
+/// Converts a DuckDB result cell into a `serde_json::Value`, covering the column
+/// types this store's own schema (ints, floats, text, bools) actually produces.
+#[cfg(feature = "embedded-sql")]
+fn duckdb_value_to_json(v: duckdb::types::Value) -> Value {
+    use duckdb::types::Value as V;
+    match v {
+        V::Null => Value::Null,
+        V::Boolean(b) => Value::Bool(b),
+        V::TinyInt(i) => Value::from(i),
+        V::SmallInt(i) => Value::from(i),
+        V::Int(i) => Value::from(i),
+        V::BigInt(i) => Value::from(i),
+        V::HugeInt(i) => serde_json::Number::from_f64(i as f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        V::UTinyInt(i) => Value::from(i),
+        V::USmallInt(i) => Value::from(i),
+        V::UInt(i) => Value::from(i),
+        V::UBigInt(i) => Value::from(i),
+        V::Float(f) => serde_json::Number::from_f64(f as f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        V::Double(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        V::Text(s) => Value::String(s),
+        other => Value::String(format!("{other:?}")),
+    }
 }
 
 #[cfg(test)]
