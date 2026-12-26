@@ -21,7 +21,7 @@ build-hook:
 # CPU build_dir, using MSVC (cl.exe) as nvcc requires on Windows. Needs a CUDA-enabled
 # llama.cpp build_cuda tree already configured/built at {{llama_dir}}/build_cuda.
 build-hook-cuda:
-    cmd /c "call \"{{vcvars}}\" && set LLAMA_DIR={{llama_dir}} && cmake -S hook_bridge -B hook_bridge/build_gpu -G Ninja -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe -DAFR_WITH_LLAMA=ON -DLLAMA_BUILD_SUBDIR=build_cuda && cmake --build hook_bridge/build_gpu --config Release"
+    cmd /c "call \"{{vcvars}}\" && set \"LLAMA_DIR={{llama_dir}}\" && cmake -S hook_bridge -B hook_bridge/build_gpu -G Ninja -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe -DAFR_WITH_LLAMA=ON -DLLAMA_BUILD_SUBDIR=build_cuda && cmake --build hook_bridge/build_gpu --config Release"
 
 build: build-rust build-hook
 

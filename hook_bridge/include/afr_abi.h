@@ -164,13 +164,12 @@ AFR_API int32_t afr_llama_run_prompt(
 );
 
 /*
- * Counterfactual replay with genuine KV-prefix reuse: loads the model and
- * runs the prompt prefill exactly ONCE, snapshots the resulting KV cache for
- * sequence 0 via llama_state_seq_get_data, then forks TWO decode
- * continuations from that identical snapshot: one unpatched baseline and one
- * with `afr_bridge_set_patch(patch_layer, patch_scale)` active. Returns 0 on
- * success, < 0 on error. out_kv_prefix_reused is set to 1 iff the snapshot
- * was captured and reused for both branches (0 only on a fallback path).
+ * Counterfactual replay from one model load and one prompt prefill. Sequence state is
+ * snapshotted just before the final prompt token, then a baseline and a patched
+ * continuation each decode from it. Works for hybrid/recurrent models because the
+ * snapshot is restored into cleared memory and never rolled back.
+ * Returns 0 on success, < 0 on error. out_kv_prefix_reused is 1 iff the second branch
+ * started from the restored snapshot (0 means it had to prefill again).
  */
 AFR_API int32_t afr_llama_run_prompt_compare(
     AfrBridgeHandle* handle,
@@ -185,24 +184,6 @@ AFR_API int32_t afr_llama_run_prompt_compare(
     char*            out_patched_text,
     size_t           out_patched_cap,
     uint8_t*         out_kv_prefix_reused
-);
-
-/*
- * Single-model-load counterfactual replay: loads the GGUF weights once, then runs
- * two clean independent llama_context decodes (unpatched vs patched).
- */
-AFR_API int32_t afr_llama_run_prompt_pair(
-    AfrBridgeHandle* handle,
-    const char*      model_path,
-    const char*      prompt,
-    int32_t          max_tokens,
-    int32_t          n_gpu_layers,
-    int32_t          patch_layer,
-    float            patch_scale,
-    char*            out_base_text,
-    size_t           out_base_cap,
-    char*            out_patch_text,
-    size_t           out_patch_cap
 );
 #endif
 

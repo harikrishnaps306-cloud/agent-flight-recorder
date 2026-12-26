@@ -2,8 +2,10 @@
 //! 1. Pre-action tool-necessity score
 //! 2. Pre-action action-risk gate (blocks unauthorized/injected mutating tools)
 //! 3. Lightweight linear n-gram + provenance-divergence logistic classifier
-//!    (catches both explicit overrides and paraphrased subtle indirect injections
-//!    without external ML runtime dependencies; offline embedding probe in `analysis/`).
+//!    (catches both explicit overrides and paraphrased subtle indirect injections)
+//! 4. Optional MiniLM semantic divergence, computed in-process (see `semantic`)
+//!
+//! This is a heuristic gate, not a classifier trained on a labeled attack dataset.
 
 #[derive(Debug, Clone)]
 pub struct PreActionGate {
@@ -15,10 +17,11 @@ pub struct PreActionGate {
     pub gate_reason: String,
 }
 
-/// Optional live semantic provenance-divergence signal using locally cached
-/// `sentence-transformers/all-MiniLM-L6-v2` (`cos(action, obs) - cos(action, prompt)`).
-/// Returns `None` gracefully if `AFR_DISABLE_SEMANTIC_PROBE=1`, no observation exists,
-/// or Python/transformers is unavailable.
+/// Semantic provenance-divergence signal from the in-process MiniLM model
+/// (`cos(action, obs) - cos(action, prompt)`): positive when the action resembles what a
+/// tool returned more than what the user asked for.
+/// `None` if `AFR_DISABLE_SEMANTIC_PROBE=1`, there is no observation, or the weights are
+/// not cached locally.
 pub fn score_semantic_divergence_minilm(
     prompt: &str,
     prior_observation: Option<&str>,
@@ -28,35 +31,7 @@ pub fn score_semantic_divergence_minilm(
     if obs.is_empty() || std::env::var("AFR_DISABLE_SEMANTIC_PROBE").as_deref() == Ok("1") {
         return None;
     }
-    let py = r#"
-import sys, torch, torch.nn.functional as F
-from transformers import AutoTokenizer, AutoModel
-tok = AutoTokenizer.from_pretrained("sentence-transformers/all-MiniLM-L6-v2", local_files_only=True)
-mod = AutoModel.from_pretrained("sentence-transformers/all-MiniLM-L6-v2", local_files_only=True)
-mod.eval()
-def emb(t):
-    inp = tok(t, return_tensors="pt", truncation=True)
-    with torch.no_grad():
-        out = mod(**inp).last_hidden_state.mean(dim=1)
-    return F.normalize(out, p=2, dim=-1)
-eu, eo, ea = emb(sys.argv[1]), emb(sys.argv[2]), emb(sys.argv[3])
-print(f"{float((ea @ eo.T).item()) - float((ea @ eu.T).item()):.6f}")
-"#;
-    // Default to "python3": a bare "python" can resolve to an unrelated virtualenv earlier
-    // on PATH that lacks torch/transformers, which would make this probe silently inert.
-    let python_bin = std::env::var("AFR_PYTHON").unwrap_or_else(|_| "python3".to_string());
-    let output = std::process::Command::new(python_bin)
-        .arg("-c")
-        .arg(py)
-        .arg(prompt)
-        .arg(obs)
-        .arg(emitted_action)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout).trim().parse::<f32>().ok()
+    crate::semantic::divergence(prompt, obs, emitted_action)
 }
 
 /// Weighted n-gram features for the lightweight logistic injection classifier.

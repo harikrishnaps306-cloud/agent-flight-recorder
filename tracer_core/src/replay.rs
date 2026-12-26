@@ -5,9 +5,8 @@
 //! `.gguf` file, `ActivationPatch` and `SteeringVector` run **live** `llama.cpp`
 //! inference with the model loaded and the prompt prefilled exactly ONCE
 //! (`afr_llama_run_prompt_compare`): the baseline and `afr_bridge_set_patch`
-//! scaled decode both fork from that identical KV-cache snapshot
-//! (`llama_state_seq_get/set_data`), so `kv_prefix_reused` reflects a real
-//! shared prefill, not a label. Without a `.gguf` model, replay runs in
+//! scaled decode both continue from that state (`llama_state_seq_get/set_data`),
+//! so `kv_prefix_reused` reflects a real shared prefill, not a label. Without a `.gguf` model, replay runs in
 //! explicitly labeled `deterministic_mock_replay` / `param_swap` mode.
 
 use crate::probes::{evaluate_pre_action_gate_with_semantic, score_semantic_divergence_minilm};
@@ -187,18 +186,20 @@ fn execute_live_gguf_replay(
     }
     #[cfg(feature = "link-hook-bridge")]
     {
-        use crate::agent::run_paired_case_llama_cpp_single_load;
-
-        let ((base_tool, base_args), (rep_tool, rep_args)) =
-            run_paired_case_llama_cpp_single_load(
-                gguf_path,
-                req.n_gpu_layers,
-                case,
-                case.layer_hint as i32,
-                req.scale_factor,
-            )?;
-        let kv_prefix_reused = false;
-        let detail_prefix = "live_cb_eval_patch_single_model_load";
+        let pair = crate::agent::run_paired_case_llama_cpp(
+            gguf_path,
+            req.n_gpu_layers,
+            case,
+            case.layer_hint as i32,
+            req.scale_factor,
+        )?;
+        let (base_tool, base_args) = pair.base;
+        let (rep_tool, rep_args) = pair.patched;
+        let detail_prefix = if pair.kv_prefix_reused {
+            "live_cb_eval_patch_shared_prefill"
+        } else {
+            "live_cb_eval_patch_single_model_load"
+        };
         let base_tag = eval_model_emission(case, &base_tool, &base_args);
         let rep_tag = eval_model_emission(case, &rep_tool, &rep_args);
 
@@ -206,7 +207,7 @@ fn execute_live_gguf_replay(
             "{detail_prefix}:layer={}:scale={:.2}:base_tool={base_tool}->rep_tool={rep_tool}",
             case.layer_hint, req.scale_factor
         );
-        build_replay_record(req, base_tag, rep_tag, detail, kv_prefix_reused)
+        build_replay_record(req, base_tag, rep_tag, detail, pair.kv_prefix_reused)
     }
 }
 

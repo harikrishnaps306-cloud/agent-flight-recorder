@@ -7,9 +7,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #if defined(AFR_HAS_LLAMA)
 struct llama_context_params;
+struct llama_model;
 #endif
 
 namespace afr {
@@ -48,6 +51,18 @@ struct BridgeState {
     float  norm_hist[kHistSize]{};
     size_t hist_pos{0};
     size_t hist_count{0};
+
+    /* L2 norm of the most recently captured hidden-state row. Logit frames report this,
+     * since a norm over vocabulary logits is not comparable with baseline_norm_ref. */
+    float last_hidden_norm{0.0f};
+
+#if defined(AFR_HAS_LLAMA)
+    /* Model kept loaded across runs on this bridge; freed by release_model(). */
+    llama_model* model{nullptr};
+    std::string  model_path;
+    int32_t      model_gpu_layers{0};
+    std::vector<std::string> token_pieces;
+#endif
 
     explicit BridgeState(const AfrBridgeConfig& c)
         : cfg(c), ring(c.ring_capacity > 0 ? c.ring_capacity : AFR_DEFAULT_RING_CAPACITY) {}
@@ -96,8 +111,13 @@ int32_t record_layer_event(
 
 #if defined(AFR_HAS_LLAMA)
 void attach_llama_cb(BridgeState* state, llama_context_params* params);
+void release_model(BridgeState* state);
 #endif
 
 } /* namespace afr */
+
+struct AfrBridgeHandle {
+    afr::BridgeState* impl;
+};
 
 #endif /* AFR_INTERNAL_HPP */

@@ -25,7 +25,9 @@ A local, low-overhead systems debugger for open-weight tool-calling LLMs that tr
   - Includes C++ unit tests (`afr_cpp_tests` via `ctest`).
 - **`tracer_core/` (Rust):**
   - Owns the agent state machine, tool schema validator, 3-tool deterministic sandbox (`query_records`, `filter_dataset`, `update_entry`), deterministic policy/provenance pre-action gate, regression fixture exporter, and CLI (`trace`, `query`, `replay`, `diff`, `bench`).
-  - Writes partitioned JSONL tables (`runs`, `steps`, `parameter_events`, `replays`) plus a DuckDB `schema.sql` view file; pass `--parquet` on `trace` (requires `python` + `pyarrow` on `PATH`, or `AFR_PYTHON`) to materialize `.parquet` files.
+  - Writes partitioned JSONL tables (`runs`, `steps`, `parameter_events`, `replays`) plus a DuckDB `schema.sql` view file; pass `--parquet` on `trace` to also write native `.parquet` files. Build with `--features embedded-sql` for `tracer sql "<query>"`, which runs an embedded DuckDB over the same views.
+  - Pre-action gate: rule-based signals plus an in-process `all-MiniLM-L6-v2` divergence score (no Python). Weights are read from the local Hugging Face cache or `AFR_MINILM_DIR`; without them the gate uses rules only. It is a heuristic, not a classifier trained on labeled attacks.
+  - Live replay prefills the prompt once and decodes both the baseline and the patched branch from that state (`kv_prefix_reused`), including on hybrid/recurrent models.
 - **`analysis/` (Optional Python, Offline Only):**
   - Multi-model/temperature benchmarks, `all-MiniLM-L6-v2` semantic provenance-divergence probe, and CUDA PyTorch forward-hook verification.
 

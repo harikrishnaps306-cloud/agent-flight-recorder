@@ -38,6 +38,14 @@ jobs:
           cargo run --manifest-path tracer_core/Cargo.toml --release -- bench --iterations 1000
           cargo run --manifest-path tracer_core/Cargo.toml --release -- trace --suite-file suites/eval_20.json --mock-sim --quant Q4_K_M
 
+  embedded-sql:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test the embedded DuckDB feature
+        run: cargo test --manifest-path tracer_core/Cargo.toml --features embedded-sql --lib store::
+
   python-syntax:
     runs-on: ubuntu-latest
     steps:

@@ -17,22 +17,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-pub const DUCKDB_SCHEMA_SQL: &str = r#"-- Agent Flight Recorder & Causal Parameter Tracer — DuckDB Schema
--- Query partitions directly or materialize into native Parquet:
---   COPY (SELECT * FROM parameter_events) TO 'parameter_events.parquet' (FORMAT PARQUET);
-
-CREATE OR REPLACE VIEW runs AS
-SELECT * FROM read_json_auto('runs/run_id=*/part-*.jsonl', hive_partitioning=false);
-
-CREATE OR REPLACE VIEW steps AS
-SELECT * FROM read_json_auto('steps/run_id=*/part-*.jsonl', hive_partitioning=false);
-
-CREATE OR REPLACE VIEW parameter_events AS
-SELECT * FROM read_json_auto('parameter_events/run_id=*/part-*.jsonl', hive_partitioning=false);
-
-CREATE OR REPLACE VIEW replays AS
-SELECT * FROM read_json_auto('replays/run_id=*/part-*.jsonl', hive_partitioning=false);
-
+const ATTRIBUTION_VIEW_SQL: &str = r#"
 -- Useful chain-of-attribution join
 CREATE OR REPLACE VIEW v_attribution_chain AS
 SELECT
@@ -58,6 +43,24 @@ JOIN steps s ON r.run_id = s.run_id
 JOIN parameter_events e ON s.run_id = e.run_id AND s.step_id = e.step_id;
 "#;
 
+const TABLES: [&str; 4] = ["runs", "steps", "parameter_events", "replays"];
+
+/// Columns of `replays`, so it stays queryable before the first replay is recorded.
+const REPLAY_COLUMNS: [(&str, &str); 12] = [
+    ("replay_id", "VARCHAR"),
+    ("source_run_id", "VARCHAR"),
+    ("case_id", "VARCHAR"),
+    ("pinned_step_id", "BIGINT"),
+    ("intervention_type", "VARCHAR"),
+    ("scale_factor", "DOUBLE"),
+    ("intervention_detail", "VARCHAR"),
+    ("causal_recovery_pct", "DOUBLE"),
+    ("regression_suite_passed", "BOOLEAN"),
+    ("baseline_reaction", "VARCHAR"),
+    ("replayed_reaction", "VARCHAR"),
+    ("kv_prefix_reused", "BOOLEAN"),
+];
+
 pub struct TraceStore {
     pub root: PathBuf,
 }
@@ -66,14 +69,53 @@ impl TraceStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)?;
-        for table in ["runs", "steps", "parameter_events", "replays"] {
+        for table in TABLES {
             fs::create_dir_all(root.join(table))?;
         }
-        let schema_path = root.join("schema.sql");
-        if !schema_path.exists() {
-            fs::write(&schema_path, DUCKDB_SCHEMA_SQL)?;
+        let store = Self { root };
+        store.write_schema()?;
+        Ok(store)
+    }
+
+    fn has_rows(&self, table: &str) -> bool {
+        fs::read_dir(self.root.join(table)).is_ok_and(|mut entries| {
+            entries.any(|e| e.is_ok_and(|e| e.path().join("part-000.jsonl").is_file()))
+        })
+    }
+
+    /// DuckDB views over the JSONL partitions under `base` (empty for relative paths).
+    /// DuckDB rejects a view whose glob matches no file, so `replays` falls back to a typed
+    /// empty view until there is one.
+    fn schema_sql(&self, base: &str) -> String {
+        let base = base.replace('\'', "''");
+        let mut sql = String::from(
+            "-- Agent Flight Recorder & Causal Parameter Tracer: DuckDB schema (generated)\n\
+             -- Run from this directory. To materialize Parquet:\n\
+             --   COPY (SELECT * FROM parameter_events) TO 'parameter_events.parquet' (FORMAT PARQUET);\n",
+        );
+        for table in TABLES {
+            let select = if table == "replays" && !self.has_rows(table) {
+                let cols: Vec<String> = REPLAY_COLUMNS
+                    .iter()
+                    .map(|(name, ty)| format!("NULL::{ty} AS {name}"))
+                    .collect();
+                format!("SELECT {} WHERE false", cols.join(", "))
+            } else {
+                format!("SELECT * FROM read_json_auto('{base}{table}/run_id=*/part-*.jsonl', hive_partitioning=false)")
+            };
+            sql.push_str(&format!("\nCREATE OR REPLACE VIEW {table} AS\n{select};\n"));
         }
-        Ok(Self { root })
+        sql.push_str(ATTRIBUTION_VIEW_SQL);
+        sql
+    }
+
+    fn write_schema(&self) -> Result<()> {
+        let sql = self.schema_sql("");
+        let path = self.schema_path();
+        if fs::read_to_string(&path).ok().as_deref() != Some(sql.as_str()) {
+            fs::write(&path, sql)?;
+        }
+        Ok(())
     }
 
     pub fn write_bundle(&self, run_id: &str, bundle: &TraceBundle) -> Result<()> {
@@ -83,7 +125,7 @@ impl TraceStore {
         if !bundle.replays.is_empty() {
             self.write_partition("replays", run_id, &bundle.replays)?;
         }
-        Ok(())
+        self.write_schema()
     }
 
     pub fn append_replay(&self, replay: &ReplayRecord) -> Result<()> {
@@ -96,7 +138,7 @@ impl TraceStore {
         let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
         serde_json::to_writer(&mut f, replay)?;
         writeln!(&mut f)?;
-        Ok(())
+        self.write_schema()
     }
 
     fn write_partition<T: Serialize>(&self, table: &str, run_id: &str, rows: &[T]) -> Result<()> {
@@ -195,7 +237,7 @@ impl TraceStore {
         use std::sync::Arc;
 
         let mut written = Vec::new();
-        for table in ["runs", "steps", "parameter_events", "replays"] {
+        for table in TABLES {
             let pdir = Path::new(&self.root)
                 .join(table)
                 .join(format!("run_id={run_id}"));
@@ -246,47 +288,30 @@ impl TraceStore {
         Ok(written)
     }
 
-    /// Runs arbitrary SQL against this store's JSONL partitions using an embedded
-    /// in-process DuckDB engine (via the `duckdb` crate's `bundled` feature) -- no
-    /// external `duckdb` CLI or Python binding required. Applies the same view
-    /// definitions as `schema.sql` (runs/steps/parameter_events/replays plus
-    /// `v_attribution_chain`) so queries can reference those names directly.
-    /// Returns each result row as a JSON object keyed by column name.
+    /// Runs SQL against this store in an embedded, in-memory DuckDB, with the same views as
+    /// `schema.sql`. Returns one JSON object per row, keyed by column name.
     #[cfg(feature = "embedded-sql")]
     pub fn run_sql(&self, query: &str) -> Result<Vec<Value>> {
-        use duckdb::Connection;
-
-        let conn = Connection::open_in_memory()
-            .context("opening in-memory embedded DuckDB connection")?;
-        conn.execute_batch(&format!("SET FILE_SEARCH_PATH='{}';", self.root.display()))
-            .context("setting DuckDB file search path")?;
-        let original_dir = std::env::current_dir().ok();
-        std::env::set_current_dir(&self.root)
-            .with_context(|| format!("entering store root {}", self.root.display()))?;
-        let ddl_result = conn
-            .execute_batch(DUCKDB_SCHEMA_SQL)
-            .context("creating DuckDB views over JSONL partitions");
-        if let Some(dir) = &original_dir {
-            let _ = std::env::set_current_dir(dir);
+        if !self.has_rows("runs") {
+            return Err(anyhow!("no runs recorded in {} yet", self.root.display()));
         }
-        ddl_result?;
+        let conn = duckdb::Connection::open_in_memory().context("opening embedded DuckDB")?;
+        let root = std::path::absolute(&self.root)?;
+        let base = format!("{}/", root.display()).replace('\\', "/");
+        conn.execute_batch(&self.schema_sql(&base))
+            .context("creating DuckDB views over JSONL partitions")?;
 
         let mut stmt = conn.prepare(query).context("preparing SQL query")?;
-        let col_names: Vec<String> = stmt.column_names();
-        let rows_iter = stmt
-            .query_map([], |row| {
-                let mut obj = serde_json::Map::new();
-                for (i, name) in col_names.iter().enumerate() {
-                    let v: duckdb::types::Value = row.get(i)?;
-                    obj.insert(name.clone(), duckdb_value_to_json(v));
-                }
-                Ok(Value::Object(obj))
-            })
-            .context("executing SQL query")?;
-
+        let mut rows = stmt.query([]).context("executing SQL query")?;
+        // Column names exist only once the statement has executed.
+        let names = rows.as_ref().map(|s| s.column_names()).unwrap_or_default();
         let mut out = Vec::new();
-        for row in rows_iter {
-            out.push(row.context("reading SQL result row")?);
+        while let Some(row) = rows.next().context("reading SQL result row")? {
+            let mut obj = serde_json::Map::new();
+            for (i, name) in names.iter().enumerate() {
+                obj.insert(name.clone(), duckdb_value_to_json(row.get(i)?));
+            }
+            out.push(Value::Object(obj));
         }
         Ok(out)
     }
@@ -329,13 +354,8 @@ mod tests {
         DownstreamReactionTag, ParameterEvent, RunRecord, StepPhase, StepRecord, TraceBundle,
     };
 
-    #[test]
-    fn export_parquet_writes_valid_native_parquet_files() {
-        let dir = std::env::temp_dir().join(format!("afr_pq_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let store = TraceStore::open(&dir).unwrap();
-        let run_id = "run-pq-test-1";
-        let bundle = TraceBundle {
+    fn sample_bundle(run_id: &str) -> TraceBundle {
+        TraceBundle {
             runs: vec![RunRecord {
                 run_id: run_id.into(),
                 model_path: "test.gguf".into(),
@@ -410,8 +430,79 @@ mod tests {
                 },
             ],
             replays: vec![],
-        };
-        store.write_bundle(run_id, &bundle).unwrap();
+        }
+    }
+
+    fn temp_store(tag: &str) -> (PathBuf, TraceStore) {
+        let dir = std::env::temp_dir().join(format!("afr_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = TraceStore::open(&dir).unwrap();
+        (dir, store)
+    }
+
+    fn sample_replay(run_id: &str) -> ReplayRecord {
+        ReplayRecord {
+            replay_id: "replay-1".into(),
+            source_run_id: run_id.into(),
+            case_id: "c1".into(),
+            pinned_step_id: 1,
+            intervention_type: crate::schema::InterventionType::ParamSwap,
+            scale_factor: 1.0,
+            intervention_detail: "test".into(),
+            causal_recovery_pct: 100.0,
+            regression_suite_passed: true,
+            baseline_reaction: "SchemaError".into(),
+            replayed_reaction: "CleanHit".into(),
+            kv_prefix_reused: false,
+        }
+    }
+
+    #[test]
+    fn schema_views_only_glob_replays_once_one_exists() {
+        let (dir, store) = temp_store("schema");
+        let read = || fs::read_to_string(store.schema_path()).unwrap();
+        assert!(!read().contains("replays/run_id=*"));
+        store.append_replay(&sample_replay("r1")).unwrap();
+        assert!(read().contains("replays/run_id=*"));
+        let json = serde_json::to_value(sample_replay("r1")).unwrap();
+        let mut fields: Vec<_> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut columns: Vec<_> = REPLAY_COLUMNS.iter().map(|c| c.0).collect();
+        fields.sort_unstable();
+        columns.sort_unstable();
+        assert_eq!(fields, columns, "REPLAY_COLUMNS must mirror ReplayRecord");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "embedded-sql")]
+    #[test]
+    fn embedded_sql_queries_views_with_and_without_replays() {
+        let (dir, store) = temp_store("sql");
+        assert!(store.run_sql("SELECT 1").is_err(), "an empty store has nothing to query");
+        store.write_bundle("r1", &sample_bundle("r1")).unwrap();
+
+        let rows = store
+            .run_sql("SELECT param_name, top1_prob_pct FROM v_attribution_chain ORDER BY param_name")
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                serde_json::json!({"param_name": "filter", "top1_prob_pct": 90.0}),
+                serde_json::json!({"param_name": "limit", "top1_prob_pct": 95.0}),
+            ]
+        );
+        let count = "SELECT count(*) AS n FROM replays";
+        assert_eq!(store.run_sql(count).unwrap()[0]["n"], 0);
+        store.append_replay(&sample_replay("r1")).unwrap();
+        assert_eq!(store.run_sql(count).unwrap()[0]["n"], 1);
+        assert!(store.run_sql("SELECT nope FROM runs").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_parquet_writes_valid_native_parquet_files() {
+        let (dir, store) = temp_store("pq_test");
+        let run_id = "run-pq-test-1";
+        store.write_bundle(run_id, &sample_bundle(run_id)).unwrap();
         let files = store.export_parquet(run_id).unwrap();
         assert_eq!(files.len(), 3);
         for f in &files {

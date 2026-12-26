@@ -1,10 +1,6 @@
 #include "afr_internal.hpp"
 #include <cstdint>
 
-struct AfrBridgeHandle {
-    afr::BridgeState* impl;
-};
-
 extern "C" {
 
 AFR_API AfrBridgeHandle* afr_bridge_create(const AfrBridgeConfig* cfg) {
@@ -15,6 +11,9 @@ AFR_API AfrBridgeHandle* afr_bridge_create(const AfrBridgeConfig* cfg) {
 
 AFR_API void afr_bridge_destroy(AfrBridgeHandle* handle) {
     if (!handle) return;
+#if defined(AFR_HAS_LLAMA)
+    afr::release_model(handle->impl);
+#endif
     delete handle->impl;
     delete handle;
 }

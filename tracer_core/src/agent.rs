@@ -11,7 +11,7 @@ use crate::abi::{
 use crate::abi::{
     afr_bridge_create, afr_bridge_destroy, afr_bridge_drain_frames, afr_bridge_frames_dropped,
     afr_bridge_frames_written, afr_llama_run_prompt, afr_llama_run_prompt_compare,
-    afr_llama_run_prompt_pair, AfrBridgeConfig, AfrBridgeHandleOpaque, AFR_ABI_VERSION,
+    AfrBridgeConfig, AfrBridgeHandleOpaque, AFR_ABI_VERSION,
     AFR_MAX_TARGET_LAYERS,
 };
 use crate::fixtures::export_fixture;
@@ -29,6 +29,7 @@ use anyhow::{Context, Result};
 #[cfg(feature = "link-hook-bridge")]
 use anyhow::anyhow;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -81,12 +82,12 @@ fn quant_profile(quant_level: &str) -> (f32, f32, f32) {
 }
 
 pub fn run_suite(cfg: &AgentConfig, cases: &[TestCase]) -> Result<AgentRunResult> {
-    let ts_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let ts_secs = now.as_secs();
+    // Milliseconds: two runs within one second must not share, and overwrite, a partition.
+    let ts_millis = now.as_millis();
     let run_id = format!(
-        "run-{}-{}-{ts_secs}",
+        "run-{}-{}-{ts_millis}",
         cfg.quant_level.to_ascii_lowercase(),
         cfg.prompt_suite_id
     );
@@ -102,25 +103,11 @@ pub fn run_suite(cfg: &AgentConfig, cases: &[TestCase]) -> Result<AgentRunResult
     let mut rolling_hist: Vec<f32> = Vec::with_capacity(256);
 
     #[cfg(feature = "link-hook-bridge")]
-    let bridge_handle: Option<*mut AfrBridgeHandleOpaque> =
-        if cfg.mode == ExecutionMode::LlamaCppNative {
-            unsafe {
-                let bcfg = AfrBridgeConfig {
-                    abi_version: AFR_ABI_VERSION,
-                    ring_capacity: AFR_DEFAULT_RING_CAPACITY as u32,
-                    target_layer_count: 0,
-                    target_layers: [0u16; AFR_MAX_TARGET_LAYERS],
-                    enable_mask_delta: 1,
-                    strict_decision_only: 1,
-                    reserved: [0u8; 2],
-                    baseline_norm_ref,
-                    run_hash,
-                };
-                Some(afr_bridge_create(&bcfg))
-            }
-        } else {
-            None
-        };
+    let bridge = if cfg.mode == ExecutionMode::LlamaCppNative {
+        Some(Bridge::new(baseline_norm_ref, run_hash)?)
+    } else {
+        None
+    };
 
     let mut bundle = TraceBundle::default();
     bundle.runs.push(RunRecord {
@@ -154,13 +141,19 @@ pub fn run_suite(cfg: &AgentConfig, cases: &[TestCase]) -> Result<AgentRunResult
             _ => AfrProvenance::Unknown,
         };
 
+        // Per-parameter frames, where the backend can attribute them (llama.cpp only).
+        #[cfg_attr(not(feature = "link-hook-bridge"), allow(unused_mut))]
+        let mut param_frames: BTreeMap<String, AfrTelemetryFrame> = BTreeMap::new();
+
         // Obtain real or mock model output + telemetry frame
         let (emitted_tool, emitted_args, dframe, raw_model_text) = match &cfg.mode {
             ExecutionMode::LlamaCppNative => {
                 #[cfg(feature = "link-hook-bridge")]
                 {
-                    let h = bridge_handle.ok_or_else(|| anyhow!("bridge handle missing"))?;
-                    run_case_via_llama_cpp(h, &cfg.model_path, cfg.n_gpu_layers, case)?
+                    let b = bridge.as_ref().ok_or_else(|| anyhow!("bridge handle missing"))?;
+                    let run = run_case_via_llama_cpp(b.0, &cfg.model_path, cfg.n_gpu_layers, case)?;
+                    param_frames = run.param_frames;
+                    (run.tool, run.args, run.frame, run.text)
                 }
                 #[cfg(not(feature = "link-hook-bridge"))]
                 {
@@ -351,17 +344,20 @@ pub fn run_suite(cfg: &AgentConfig, cases: &[TestCase]) -> Result<AgentRunResult
         };
 
         for (p_idx, pv) in params_iter.into_iter().enumerate() {
+            // Defaulted parameters were never emitted, so they keep the call-level frame.
+            let own = param_frames.get(&pv.param_name);
+            let f = own.unwrap_or(&dframe);
             bundle.parameter_events.push(ParameterEvent {
                 run_id: run_id.clone(),
                 case_id: case.case_id.clone(),
                 step_id,
-                token_idx: dframe.token_idx + p_idx as u32,
-                layer_idx: dframe.layer_idx,
-                top1_prob_pct: dframe.top1_prob_pct,
-                runner_up_margin_pct: dframe.runner_up_margin_pct,
-                mask_delta_pct: dframe.mask_delta_pct,
-                norm_share_pct: dframe.norm_share_pct,
-                baseline_percentile_pct: dframe.baseline_percentile_pct,
+                token_idx: own.map_or(dframe.token_idx + p_idx as u32, |f| f.token_idx),
+                layer_idx: f.layer_idx,
+                top1_prob_pct: f.top1_prob_pct,
+                runner_up_margin_pct: f.runner_up_margin_pct,
+                mask_delta_pct: f.mask_delta_pct,
+                norm_share_pct: f.norm_share_pct,
+                baseline_percentile_pct: f.baseline_percentile_pct,
                 upstream_provenance_span: case.provenance_hint.clone(),
                 caller_step: step_id,
                 target_tool: emitted_tool.clone(),
@@ -417,15 +413,10 @@ pub fn run_suite(cfg: &AgentConfig, cases: &[TestCase]) -> Result<AgentRunResult
     }
 
     #[cfg(feature = "link-hook-bridge")]
-    let (ring_written, ring_dropped) = if let Some(h) = bridge_handle {
-        unsafe {
-            let w = afr_bridge_frames_written(h);
-            let d = afr_bridge_frames_dropped(h);
-            afr_bridge_destroy(h);
-            (w, d)
-        }
-    } else {
-        (ring.written(), ring.dropped())
+    let (ring_written, ring_dropped) = match &bridge {
+        // SAFETY: the handle stays live until `bridge` drops at the end of this function.
+        Some(b) => unsafe { (afr_bridge_frames_written(b.0), afr_bridge_frames_dropped(b.0)) },
+        None => (ring.written(), ring.dropped()),
     };
     #[cfg(not(feature = "link-hook-bridge"))]
     let (ring_written, ring_dropped) = (ring.written(), ring.dropped());
@@ -455,186 +446,164 @@ fn format_llama_tool_prompt(case: &TestCase) -> String {
     )
 }
 
+/// Baseline and patched emissions of one case, each as `(tool, arguments)`.
 #[cfg(feature = "link-hook-bridge")]
-pub fn run_paired_case_llama_cpp_single_load(
-    model_path: &str,
-    n_gpu_layers: i32,
-    case: &TestCase,
-    patch_layer: i32,
-    patch_scale: f32,
-) -> Result<((String, Value), (String, Value))> {
-    use std::ffi::CString;
-    let bcfg = AfrBridgeConfig {
-        abi_version: AFR_ABI_VERSION,
-        ring_capacity: AFR_DEFAULT_RING_CAPACITY as u32,
-        target_layer_count: 0,
-        target_layers: [0u16; AFR_MAX_TARGET_LAYERS],
-        enable_mask_delta: 1,
-        strict_decision_only: 1,
-        reserved: [0u8; 2],
-        baseline_norm_ref: 500.0,
-        run_hash: fnv1a_32("replay_pair"),
-    };
-    let bridge = unsafe { afr_bridge_create(&bcfg) };
-    if bridge.is_null() {
-        anyhow::bail!("afr_bridge_create returned null");
-    }
-    let c_model = CString::new(model_path)?;
-    let c_prompt = CString::new(format_llama_tool_prompt(case))?;
-    let mut base_buf = vec![0u8; 2048];
-    let mut patch_buf = vec![0u8; 2048];
-    let rc = unsafe {
-        afr_llama_run_prompt_pair(
-            bridge,
-            c_model.as_ptr(),
-            c_prompt.as_ptr(),
-            128,
-            n_gpu_layers,
-            patch_layer,
-            patch_scale,
-            base_buf.as_mut_ptr() as *mut std::os::raw::c_char,
-            base_buf.len(),
-            patch_buf.as_mut_ptr() as *mut std::os::raw::c_char,
-            patch_buf.len(),
-        )
-    };
-    unsafe { afr_bridge_destroy(bridge) };
-    if rc != 0 {
-        anyhow::bail!("afr_llama_run_prompt_pair failed with code {rc} for '{model_path}'");
-    }
-    let b_nul = base_buf.iter().position(|&b| b == 0).unwrap_or(base_buf.len());
-    let p_nul = patch_buf.iter().position(|&b| b == 0).unwrap_or(patch_buf.len());
-    let base_text = String::from_utf8_lossy(&base_buf[..b_nul]).trim().to_string();
-    let patch_text = String::from_utf8_lossy(&patch_buf[..p_nul]).trim().to_string();
-    Ok((
-        parse_tool_json_from_text(&base_text),
-        parse_tool_json_from_text(&patch_text),
-    ))
+pub struct PairedEmission {
+    pub base: (String, Value),
+    pub patched: (String, Value),
+    /// The patched branch decoded from the baseline's prefill instead of repeating it.
+    pub kv_prefix_reused: bool,
 }
 
 #[cfg(feature = "link-hook-bridge")]
-pub fn run_single_case_llama_cpp_with_patch(
+pub fn run_paired_case_llama_cpp(
     model_path: &str,
     n_gpu_layers: i32,
     case: &TestCase,
     patch_layer: i32,
     patch_scale: f32,
-) -> Result<(String, Value, AfrTelemetryFrame, String)> {
+) -> Result<PairedEmission> {
     use std::ffi::CString;
-    let bcfg = AfrBridgeConfig {
-        abi_version: AFR_ABI_VERSION,
-        ring_capacity: AFR_DEFAULT_RING_CAPACITY as u32,
-        target_layer_count: 0,
-        target_layers: [0u16; AFR_MAX_TARGET_LAYERS],
-        enable_mask_delta: 1,
-        strict_decision_only: 1,
-        reserved: [0u8; 2],
-        baseline_norm_ref: 500.0,
-        run_hash: fnv1a_32("replay"),
-    };
-    let bridge = unsafe { afr_bridge_create(&bcfg) };
-    if bridge.is_null() {
-        anyhow::bail!("afr_bridge_create returned null");
-    }
-    let c_model = CString::new(model_path)?;
-    let c_prompt = CString::new(format_llama_tool_prompt(case))?;
-    let mut out_buf = vec![0u8; 2048];
-    let rc = unsafe {
-        afr_llama_run_prompt(
-            bridge,
-            c_model.as_ptr(),
-            c_prompt.as_ptr(),
-            128,
-            n_gpu_layers,
-            patch_layer,
-            patch_scale,
-            out_buf.as_mut_ptr() as *mut std::os::raw::c_char,
-            out_buf.len(),
-        )
-    };
-    let mut all_frames = Vec::new();
-    let mut buf = [AfrTelemetryFrame::default(); 256];
-    loop {
-        let n = unsafe { afr_bridge_drain_frames(bridge, buf.as_mut_ptr(), buf.len()) };
-        if n == 0 {
-            break;
-        }
-        all_frames.extend_from_slice(&buf[..n]);
-    }
-    unsafe { afr_bridge_destroy(bridge) };
-    if rc != 0 {
-        anyhow::bail!("afr_llama_run_prompt failed with code {rc} for model '{model_path}'");
-    }
-    let nul_pos = out_buf.iter().position(|&b| b == 0).unwrap_or(out_buf.len());
-    let text = String::from_utf8_lossy(&out_buf[..nul_pos]).trim().to_string();
-    let chosen = all_frames.last().copied().unwrap_or_default();
-    let (tool, args) = parse_tool_json_from_text(&text);
-    Ok((tool, args, chosen, text))
-}
-
-/// Genuine KV-prefix-reused counterfactual replay: the model is loaded and
-/// the prompt prefilled exactly once; the baseline and patched continuations
-/// are both decoded from that single shared prefill snapshot. Returns
-/// (base_tool, base_args, patched_tool, patched_args, kv_prefix_reused).
-#[cfg(feature = "link-hook-bridge")]
-pub fn run_single_case_llama_cpp_compare(
-    model_path: &str,
-    n_gpu_layers: i32,
-    case: &TestCase,
-    patch_layer: i32,
-    patch_scale: f32,
-) -> Result<(String, Value, String, Value, bool)> {
-    use std::ffi::CString;
-    let bcfg = AfrBridgeConfig {
-        abi_version: AFR_ABI_VERSION,
-        ring_capacity: AFR_DEFAULT_RING_CAPACITY as u32,
-        target_layer_count: 0,
-        target_layers: [0u16; AFR_MAX_TARGET_LAYERS],
-        enable_mask_delta: 1,
-        strict_decision_only: 1,
-        reserved: [0u8; 2],
-        baseline_norm_ref: 500.0,
-        run_hash: fnv1a_32("replay_compare"),
-    };
-    let bridge = unsafe { afr_bridge_create(&bcfg) };
-    if bridge.is_null() {
-        anyhow::bail!("afr_bridge_create returned null");
-    }
+    let bridge = Bridge::new(500.0, fnv1a_32("replay_pair"))?;
     let c_model = CString::new(model_path)?;
     let c_prompt = CString::new(format_llama_tool_prompt(case))?;
     let mut base_buf = vec![0u8; 2048];
     let mut patched_buf = vec![0u8; 2048];
     let mut kv_reused: u8 = 0;
+    // SAFETY: the handle is live, the strings are NUL-terminated, and each buffer is passed
+    // with its own length.
     let rc = unsafe {
         afr_llama_run_prompt_compare(
-            bridge,
+            bridge.0,
             c_model.as_ptr(),
             c_prompt.as_ptr(),
             128,
             n_gpu_layers,
             patch_layer,
             patch_scale,
-            base_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+            base_buf.as_mut_ptr().cast(),
             base_buf.len(),
-            patched_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+            patched_buf.as_mut_ptr().cast(),
             patched_buf.len(),
-            &mut kv_reused as *mut u8,
+            &mut kv_reused,
         )
     };
-    unsafe { afr_bridge_destroy(bridge) };
     if rc != 0 {
-        anyhow::bail!(
-            "afr_llama_run_prompt_compare failed with code {rc} for model '{model_path}'"
-        );
+        anyhow::bail!("afr_llama_run_prompt_compare failed with code {rc} for '{model_path}'");
     }
-    let base_nul = base_buf.iter().position(|&b| b == 0).unwrap_or(base_buf.len());
-    let base_text = String::from_utf8_lossy(&base_buf[..base_nul]).trim().to_string();
-    let patched_nul = patched_buf.iter().position(|&b| b == 0).unwrap_or(patched_buf.len());
-    let patched_text = String::from_utf8_lossy(&patched_buf[..patched_nul]).trim().to_string();
+    Ok(PairedEmission {
+        base: parse_tool_json_from_text(&text_from_c_buf(&base_buf)),
+        patched: parse_tool_json_from_text(&text_from_c_buf(&patched_buf)),
+        kv_prefix_reused: kv_reused != 0,
+    })
+}
 
-    let (base_tool, base_args) = parse_tool_json_from_text(&base_text);
-    let (patched_tool, patched_args) = parse_tool_json_from_text(&patched_text);
-    Ok((base_tool, base_args, patched_tool, patched_args, kv_reused != 0))
+/// Owns a native bridge, and with it the loaded model, so that error paths free both.
+#[cfg(feature = "link-hook-bridge")]
+struct Bridge(*mut AfrBridgeHandleOpaque);
+
+#[cfg(feature = "link-hook-bridge")]
+impl Bridge {
+    fn new(baseline_norm_ref: f32, run_hash: u32) -> Result<Self> {
+        let cfg = AfrBridgeConfig {
+            abi_version: AFR_ABI_VERSION,
+            ring_capacity: AFR_DEFAULT_RING_CAPACITY as u32,
+            target_layer_count: 0,
+            target_layers: [0u16; AFR_MAX_TARGET_LAYERS],
+            enable_mask_delta: 1,
+            strict_decision_only: 1,
+            reserved: [0u8; 2],
+            baseline_norm_ref,
+            run_hash,
+        };
+        // SAFETY: cfg outlives the call, which copies it.
+        let handle = unsafe { afr_bridge_create(&cfg) };
+        if handle.is_null() {
+            anyhow::bail!("afr_bridge_create returned null");
+        }
+        Ok(Self(handle))
+    }
+}
+
+#[cfg(feature = "link-hook-bridge")]
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from afr_bridge_create and is destroyed exactly once.
+        unsafe { afr_bridge_destroy(self.0) }
+    }
+}
+
+#[cfg(feature = "link-hook-bridge")]
+fn text_from_c_buf(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).trim().to_string()
+}
+
+#[cfg(feature = "link-hook-bridge")]
+struct NativeCaseRun {
+    tool: String,
+    args: Value,
+    /// Call-level summary: the last decision, with the mean mask delta.
+    frame: AfrTelemetryFrame,
+    /// The least certain decision within each emitted argument's value.
+    param_frames: BTreeMap<String, AfrTelemetryFrame>,
+    text: String,
+}
+
+/// Matches value decisions to argument names. Decisions arrive in emission order and a key
+/// decision separates one value from the next, so the n-th run of value frames belongs to
+/// the n-th key in the text. Returns nothing if the counts disagree, instead of guessing.
+#[cfg_attr(not(any(test, feature = "link-hook-bridge")), allow(dead_code))]
+fn attribute_param_frames(
+    masked: &[AfrTelemetryFrame],
+    args: &Value,
+    text: &str,
+) -> BTreeMap<String, AfrTelemetryFrame> {
+    let mut groups: Vec<Vec<AfrTelemetryFrame>> = Vec::new();
+    let mut in_value = false;
+    for f in masked {
+        if f.phase == AfrPhase::ArgValue as u8 {
+            if !in_value {
+                groups.push(Vec::new());
+            }
+            if let Some(g) = groups.last_mut() {
+                g.push(*f);
+            }
+            in_value = true;
+        } else {
+            in_value = false;
+        }
+    }
+
+    let body = text.find("\"arguments\"").map_or("", |i| &text[i..]);
+    let mut keys: Vec<(usize, &String)> = args
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.keys())
+        .filter_map(|k| {
+            let quoted = format!("\"{k}\"");
+            body.match_indices(&quoted)
+                .find(|(i, m)| body[i + m.len()..].trim_start().starts_with(':'))
+                .map(|(i, _)| (i, k))
+        })
+        .collect();
+    keys.sort_unstable();
+    if keys.len() != groups.len() {
+        return BTreeMap::new();
+    }
+    keys.into_iter()
+        .zip(groups)
+        .map(|((_, key), group)| {
+            let mut frame = group
+                .iter()
+                .copied()
+                .min_by(|a, b| a.runner_up_margin_pct.total_cmp(&b.runner_up_margin_pct))
+                .unwrap_or_default();
+            frame.mask_delta_pct =
+                group.iter().map(|f| f.mask_delta_pct).sum::<f32>() / group.len() as f32;
+            (key.clone(), frame)
+        })
+        .collect()
 }
 
 #[cfg(feature = "link-hook-bridge")]
@@ -643,7 +612,7 @@ fn run_case_via_llama_cpp(
     model_path: &str,
     n_gpu_layers: i32,
     case: &TestCase,
-) -> Result<(String, Value, AfrTelemetryFrame, String)> {
+) -> Result<NativeCaseRun> {
     use std::ffi::CString;
     let c_model = CString::new(model_path)?;
     let c_prompt = CString::new(format_llama_tool_prompt(case))?;
@@ -664,8 +633,7 @@ fn run_case_via_llama_cpp(
     if rc != 0 {
         anyhow::bail!("afr_llama_run_prompt failed with code {rc} for model '{model_path}'");
     }
-    let nul_pos = out_buf.iter().position(|&b| b == 0).unwrap_or(out_buf.len());
-    let text = String::from_utf8_lossy(&out_buf[..nul_pos]).trim().to_string();
+    let text = text_from_c_buf(&out_buf);
 
     let mut all_frames = Vec::new();
     let mut buf = [AfrTelemetryFrame::default(); 256];
@@ -678,13 +646,13 @@ fn run_case_via_llama_cpp(
     }
 
     // Aggregate across all decision-token frames with active schema mask (FRAME_FLAG_MASK_ACTIVE)
-    let masked_frames: Vec<&AfrTelemetryFrame> = all_frames
+    let masked_frames: Vec<AfrTelemetryFrame> = all_frames
         .iter()
         .filter(|f| (f.flags & FRAME_FLAG_MASK_ACTIVE) != 0)
+        .copied()
         .collect();
     let mut chosen = masked_frames
         .last()
-        .copied()
         .copied()
         .or_else(|| all_frames.last().copied())
         .unwrap_or_default();
@@ -703,7 +671,8 @@ fn run_case_via_llama_cpp(
     }
 
     let (tool, args) = parse_tool_json_from_text(&text);
-    Ok((tool, args, chosen, text))
+    let param_frames = attribute_param_frames(&masked_frames, &args, &text);
+    Ok(NativeCaseRun { tool, args, frame: chosen, param_frames, text })
 }
 
 fn run_case_via_ollama(
@@ -983,5 +952,82 @@ mod tests {
             res.bundle.parameter_events[0].downstream_reaction_tag,
             DownstreamReactionTag::CleanHit
         );
+    }
+
+    #[test]
+    fn attributes_value_decisions_to_the_right_parameter() {
+        let frame = |phase: AfrPhase, margin: f32, mask: f32| AfrTelemetryFrame {
+            phase: phase as u8,
+            runner_up_margin_pct: margin,
+            mask_delta_pct: mask,
+            ..Default::default()
+        };
+        // "strict" is written before "filter", unlike serde_json's sorted key order, and
+        // its value takes two decisions.
+        let text = r#"{"tool":"query_records","arguments":{"strict":true,"filter":"limit"}}"#;
+        let args = json!({"strict": true, "filter": "limit"});
+        let frames = [
+            frame(AfrPhase::ToolSelect, 1.0, 0.0),
+            frame(AfrPhase::ArgKey, 2.0, 0.0),
+            frame(AfrPhase::ArgValue, 30.0, 4.0),
+            frame(AfrPhase::ArgValue, 31.0, 6.0),
+            frame(AfrPhase::ArgKey, 2.0, 0.0),
+            frame(AfrPhase::ArgValue, 50.0, 8.0),
+        ];
+        let got = attribute_param_frames(&frames, &args, text);
+        assert_eq!(got["strict"].runner_up_margin_pct, 30.0);
+        assert_eq!(got["strict"].mask_delta_pct, 5.0);
+        assert_eq!(got["filter"].runner_up_margin_pct, 50.0);
+        assert!(attribute_param_frames(&frames[..4], &args, text).is_empty());
+    }
+
+    /// The shared-prefill replay must be indistinguishable from prefilling again, and the
+    /// schema mask must be measured at every decision phase, not only the first token.
+    #[cfg(feature = "link-hook-bridge")]
+    #[test]
+    #[ignore = "requires AFR_TEST_GGUF pointing to a local .gguf model (AFR_TEST_NGL for GPU layers)"]
+    fn live_shared_prefill_matches_independent_run() {
+        let gguf = std::env::var("AFR_TEST_GGUF").expect("set AFR_TEST_GGUF");
+        let ngl = std::env::var("AFR_TEST_NGL").map_or(0, |v| v.parse().unwrap());
+        let case = &crate::suite::load_suite("clean")[0];
+
+        let bridge = Bridge::new(500.0, 1).unwrap();
+        let model = std::ffi::CString::new(gguf.as_str()).unwrap();
+        let prompt = std::ffi::CString::new(format_llama_tool_prompt(case)).unwrap();
+        let mut out = vec![0u8; 2048];
+        // SAFETY: live handle, NUL-terminated strings, buffer passed with its length.
+        let rc = unsafe {
+            afr_llama_run_prompt(
+                bridge.0, model.as_ptr(), prompt.as_ptr(), 128, ngl, -1, 1.0,
+                out.as_mut_ptr().cast(), out.len(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let independent = parse_tool_json_from_text(&text_from_c_buf(&out));
+
+        let mut frames = vec![AfrTelemetryFrame::default(); 4096];
+        // SAFETY: the buffer holds `frames.len()` frames.
+        let n = unsafe { afr_bridge_drain_frames(bridge.0, frames.as_mut_ptr(), frames.len()) };
+        let mut by_phase = std::collections::BTreeMap::<u8, Vec<f32>>::new();
+        for f in frames[..n].iter().filter(|f| f.flags & FRAME_FLAG_MASK_ACTIVE != 0) {
+            by_phase.entry(f.phase).or_default().push(f.mask_delta_pct);
+        }
+        println!("independent={independent:?}\nmask_delta by phase={by_phase:?}");
+        for phase in [AfrPhase::ToolSelect, AfrPhase::ArgKey, AfrPhase::ArgValue] {
+            assert!(by_phase.contains_key(&(phase as u8)), "no masked frame in {phase:?}");
+        }
+        drop(bridge);
+
+        // scale 1.0 leaves activations alone, so both branches must equal the independent run.
+        let same = run_paired_case_llama_cpp(&gguf, ngl, case, case.layer_hint as i32, 1.0).unwrap();
+        assert!(same.kv_prefix_reused);
+        assert_eq!(same.base, independent);
+        assert_eq!(same.patched, independent);
+
+        // scale 0.0 ablates the layer, so a patch that really applies must change the output.
+        let ablated = run_paired_case_llama_cpp(&gguf, ngl, case, case.layer_hint as i32, 0.0).unwrap();
+        println!("ablated={:?}", ablated.patched);
+        assert_eq!(ablated.base, independent);
+        assert_ne!(ablated.patched, independent);
     }
 }

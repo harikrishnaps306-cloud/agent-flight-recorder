@@ -176,10 +176,9 @@ extern "C" {
         out_text: *mut std::os::raw::c_char,
         out_text_cap: usize,
     ) -> i32;
-    /// Loads the model and prefills the prompt exactly once, snapshots the KV
-    /// cache, then forks a baseline and a patched decode continuation from
-    /// that identical snapshot. `out_kv_prefix_reused` is 1 iff both branches
-    /// genuinely shared the prefill.
+    /// Loads the model and prefills the prompt once, then decodes a baseline and a
+    /// patched continuation from that shared state. `out_kv_prefix_reused` is 0 if
+    /// the state could not be restored and the prompt was prefilled again.
     pub fn afr_llama_run_prompt_compare(
         handle: *mut AfrBridgeHandleOpaque,
         model_path: *const std::os::raw::c_char,
@@ -193,19 +192,6 @@ extern "C" {
         out_patched_text: *mut std::os::raw::c_char,
         out_patched_cap: usize,
         out_kv_prefix_reused: *mut u8,
-    ) -> i32;
-    pub fn afr_llama_run_prompt_pair(
-        handle: *mut AfrBridgeHandleOpaque,
-        model_path: *const std::os::raw::c_char,
-        prompt: *const std::os::raw::c_char,
-        max_tokens: i32,
-        n_gpu_layers: i32,
-        patch_layer: i32,
-        patch_scale: f32,
-        out_base_text: *mut std::os::raw::c_char,
-        out_base_cap: usize,
-        out_patch_text: *mut std::os::raw::c_char,
-        out_patch_cap: usize,
     ) -> i32;
 }
 

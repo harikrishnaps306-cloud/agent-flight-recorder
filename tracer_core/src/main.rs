@@ -184,7 +184,7 @@ fn main() -> Result<()> {
             let res = run_suite(&cfg, &cases)?;
             store.write_bundle(&res.run_id, &res.bundle)?;
             let parquet_files = if parquet {
-                store.export_parquet(&res.run_id).unwrap_or_default()
+                store.export_parquet(&res.run_id)?
             } else {
                 vec![]
             };

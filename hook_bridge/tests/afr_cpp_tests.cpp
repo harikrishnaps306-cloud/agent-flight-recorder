@@ -1,6 +1,8 @@
 #include "afr_abi.h"
 #include "afr_json_phase.h"
 #include "afr_ring_buffer.h"
+/* These tests are asserts: keep them in Release builds, which define NDEBUG. */
+#undef NDEBUG
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -94,6 +96,37 @@ int main() {
         assert(tr.current_phase(4) == AFR_PHASE_ARG_VALUE);
         tr.feed("}}", 2);
         assert(tr.current_phase(5) == AFR_PHASE_NONE);
+    }
+
+    /* 5. Schema mask is evaluated at every tool/key/value slot, not only at step 0 */
+    {
+        afr::JsonPhaseTracker tr;
+        auto feed = [&](const char* s) { tr.feed(s, std::strlen(s)); };
+        auto slot = [&] { return afr::slot_constraint(tr); };
+
+        assert(slot().is_decision() && slot().allows("{\"") && !slot().allows("Sure"));
+        feed("{\"tool\": \"");
+        assert(slot().is_decision() && slot().allows("query") && !slot().allows("delete"));
+        feed("query_records");
+        assert(slot().is_decision() && slot().allows("\",") && !slot().allows("_x"));
+        feed("\"");
+        assert(!slot().is_decision()); /* tool name finished, nothing left to choose */
+        feed(", \"arguments\": {");
+        assert(tr.tool == "\"query_records\"" && tr.current_phase(5) == AFR_PHASE_ARG_KEY);
+        assert(slot().is_decision() && slot().allows(" \"") && !slot().allows("\"thresh"));
+        feed("\"limit\":");
+        assert(tr.current_phase(6) == AFR_PHASE_ARG_VALUE);
+        assert(slot().is_decision() && slot().allows(" 5") && !slot().allows("\"5"));
+        feed(" 5");
+        assert(!slot().is_decision()); /* digits of a committed value are not a new choice */
+        feed(", \"strict\": ");
+        assert(slot().is_decision() && slot().allows("true") && !slot().allows("yes"));
+        feed("true, \"filter\":\""); /* one token may close the key and open the value */
+        assert(slot().is_decision() && slot().allows("west"));
+        feed("a}b\"");
+        assert(!tr.complete()); /* a brace inside a string does not close the object */
+        feed("}}");
+        assert(tr.complete());
     }
 
     std::printf("ALL C++ HOOK_BRIDGE TESTS PASSED.\n");

@@ -18,3 +18,9 @@ Every metric emitted by `hook_bridge/` and `tracer_core/` is bounded to `[0, 100
 - No full multi-layer hidden-state tensors are written to disk on every token.
 - `cb_eval` in `hook_bridge/src/afr_cb_eval.cpp` is registered **outside** graph-reuse-only branches so capture never silently stops after pass 1.
 - Steering scale is clamped to `±1.5` (`MAX_ABS_STEERING_SCALE`) and every replay runs the clean baseline regression gate.
+
+### Where `mask_delta_pct` is measured
+
+In `LlamaCppNative` mode the schema mask is evaluated at every token where the tool schema leaves a real choice: the tool name, each argument key, and the start of each argument value (every token of it for enumerated values, the opening quote and first content token for strings). A token is allowed if appending it keeps the output a valid prefix of the schema. Tokens that only finish an already determined string are not measured.
+
+Each emitted parameter reports the least certain decision (smallest runner-up margin) within its value, with the mean `mask_delta_pct` over that value's decisions. Inside a free-form string the schema allows any text, so `mask_delta_pct` is 0 there. Defaulted parameters, and calls whose decisions cannot be matched one-to-one with keys, report the call-level summary: the last decision, with the mean `mask_delta_pct` over all decisions.

@@ -6,6 +6,7 @@ pub mod probes;
 pub mod replay;
 pub mod sandbox;
 pub mod schema;
+pub mod semantic;
 pub mod store;
 pub mod suite;
 pub mod validator;

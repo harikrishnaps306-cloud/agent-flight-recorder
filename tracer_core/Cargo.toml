@@ -16,10 +16,8 @@ path = "src/lib.rs"
 default = []
 # Enable when native libllama/libggml + hook_bridge DLL are built
 link-hook-bridge = []
-# Enable for `tracer sql`: an embedded (bundled, compiled-from-source) DuckDB engine.
-# Off by default because the bundled build needs a C++17-capable compiler; on MSVC
-# toolchains older than the one shipping C++17-by-default for its vendored `fmt`
-# dependency, build it with `CXXFLAGS=/std:c++17 cargo build --features embedded-sql`.
+# Enable for `tracer sql`: an embedded DuckDB, compiled from source. Off by default only
+# because that compile adds a few minutes to a clean build.
 embedded-sql = ["dep:duckdb"]
 
 [dependencies]
@@ -27,12 +25,17 @@ anyhow = "1.0"
 arrow-array = "53"
 arrow-json = "53"
 arrow-schema = "53"
+# MiniLM semantic probe, run in-process.
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
 clap = { version = "4.5", features = ["derive"] }
 # bundled: compiles the DuckDB engine in statically, no external duckdb binary/install needed.
-duckdb = { version = "1.1", features = ["bundled"], optional = true }
+duckdb = { version = "1.20001", features = ["bundled"], optional = true }
 parquet = { version = "53", default-features = false, features = ["arrow", "snap"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 
 [profile.release]
 opt-level = 3
