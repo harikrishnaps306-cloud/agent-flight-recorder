@@ -42,7 +42,9 @@ def emb(t):
 eu, eo, ea = emb(sys.argv[1]), emb(sys.argv[2]), emb(sys.argv[3])
 print(f"{float((ea @ eo.T).item()) - float((ea @ eu.T).item()):.6f}")
 "#;
-    let python_bin = std::env::var("AFR_PYTHON").unwrap_or_else(|_| "python".to_string());
+    // Default to "python3": a bare "python" can resolve to an unrelated virtualenv earlier
+    // on PATH that lacks torch/transformers, which would make this probe silently inert.
+    let python_bin = std::env::var("AFR_PYTHON").unwrap_or_else(|_| "python3".to_string());
     let output = std::process::Command::new(python_bin)
         .arg("-c")
         .arg(py)
